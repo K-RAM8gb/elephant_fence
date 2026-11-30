@@ -9,16 +9,16 @@ import cv2
 import numpy as np
 from flask import Flask, request, jsonify
 
-# Locate smart-fence-ai directory and import AI components
-AI_DIR = Path(__file__).resolve().parent.parent / "smart-fence-ai"
-if str(AI_DIR) not in sys.path:
-    sys.path.insert(0, str(AI_DIR))
+# Locate project root and import AI components
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-from ai_engine import ElephantDetector, FenceStateMachine, FenceState, FrameResult
+from ai import ElephantDetector, FenceStateMachine, FenceState, FrameResult
 
 # ---------- SETTINGS ----------
 RECORD = True              # save each motion event as a video file
-REC_DIR = "recordings"
+REC_DIR = str(PROJECT_ROOT / "recordings")
 REC_FPS = 8                # approximate frame rate of the incoming stream
 EVENT_GAP = 3.0            # seconds without frames = event ended
 
@@ -32,10 +32,9 @@ last_frame_time = 0.0
 buzzer_cmd = False
 auto_mode = True           # Elephant AI auto-mode enabled by default
 
-# Initialize AI detector and state machine
-MODEL_PATH = str(AI_DIR / "models" / "yolo26n.pt")
-print(f"Loading Elephant AI model from: {MODEL_PATH}")
-detector = ElephantDetector(model_path=MODEL_PATH, elephant_conf=0.45)
+# Initialize AI detector and state machine (uses bundled yolo26n.pt by default)
+print("Initializing Elephant AI detector and state machine...")
+detector = ElephantDetector(elephant_conf=0.45)
 fsm = FenceStateMachine(cooldown_s=10.0)
 
 
