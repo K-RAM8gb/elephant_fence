@@ -7,6 +7,10 @@ const char* WIFI_SSID  = "Yohash";
 const char* WIFI_PASS  = "12345678";
 const char* SERVER_URL = "http://172.20.10.2:5000/frame";  // your computer's IP (updated to match 172.20.10.2)
 
+// Set to true to bypass the PIR motion sensor and stream video continuously for testing.
+// Set to false for standard motion-triggered streaming in field deployment.
+#define BYPASS_PIR_FOR_TESTING true
+
 #define PIR_PIN    1
 #define RELAY_PIN  2
 
@@ -127,8 +131,13 @@ void setup() {
     while (true) delay(1000);
   }
   connectWiFi();
-  Serial.println("PIR warming up (about 30 s)...");
-  delay(30000);
+
+  if (BYPASS_PIR_FOR_TESTING) {
+    Serial.println(">>> TEST MODE: PIR motion sensor bypassed. Continuous video streaming enabled. <<<");
+  } else {
+    Serial.println("PIR warming up (about 30 s)...");
+    delay(30000);
+  }
   Serial.println("Ready.");
 }
 
@@ -138,6 +147,24 @@ void loop() {
     connectWiFi();
   }
 
+  // --- CONTINUOUS STREAMING TEST MODE (PIR BYPASSED) ---
+  if (BYPASS_PIR_FOR_TESTING) {
+    camera_fb_t* fb = esp_camera_fb_get();
+    if (fb) {
+      bool buzzerOn = false;
+      if (sendFrame(fb, buzzerOn)) {
+        setRelay(buzzerOn);
+      }
+      esp_camera_fb_return(fb);
+    } else {
+      Serial.println("Camera capture failed");
+      delay(100);
+    }
+    delay(10); // Small delay to yield CPU to background WiFi stack
+    return;
+  }
+
+  // --- STANDARD PIR MOTION-TRIGGERED STREAMING ---
   unsigned long now = millis();
 
   // Motion seen: start or extend the streaming window
