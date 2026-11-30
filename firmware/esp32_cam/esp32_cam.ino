@@ -7,8 +7,8 @@ const char* WIFI_SSID  = "Yohash";
 const char* WIFI_PASS  = "12345678";
 const char* SERVER_URL = "http://172.20.10.2:5000/frame";  // your computer's IP (updated to match 172.20.10.2)
 
-// Set to true to bypass the PIR motion sensor and stream video continuously for testing.
-// Set to false for standard motion-triggered streaming in field deployment.
+// Set to true to bypass the PIR motion sensor and stream video continuously (server records consecutive 5-second clips).
+// Set to false for standard motion-triggered 5-second video streaming upon PIR detection in field deployment.
 #define BYPASS_PIR_FOR_TESTING true
 
 #define PIR_PIN    1
@@ -17,7 +17,7 @@ const char* SERVER_URL = "http://172.20.10.2:5000/frame";  // your computer's IP
 // Most 1-channel relay modules turn ON when IN is LOW. If yours is the opposite, set to false.
 #define RELAY_ACTIVE_LOW true
 
-const unsigned long STREAM_HOLD_MS = 10000;  // keep streaming this long after the last motion
+const unsigned long STREAM_HOLD_MS = 5000;  // keep streaming for 5 seconds after motion detected
 
 // ---------- CAMERA PINS (common ESP32-S3-CAM boards) ----------
 #define PWDN_GPIO_NUM  -1
@@ -75,7 +75,7 @@ bool initCamera() {
   config.xclk_freq_hz = 20000000;
   config.pixel_format = PIXFORMAT_JPEG;
   config.frame_size = FRAMESIZE_VGA;     // 640x480
-  config.jpeg_quality = 12;              // lower number = better quality, bigger file
+  config.jpeg_quality = 14;              // 14 provides great quality with smaller file size & faster frame rate
   config.fb_count = 2;
   config.fb_location = CAMERA_FB_IN_PSRAM;
   config.grab_mode = CAMERA_GRAB_LATEST;
@@ -106,6 +106,7 @@ bool sendFrame(camera_fb_t* fb, bool &buzzerOn) {
   http.setReuse(true);
   http.setTimeout(3000);
   http.addHeader("Content-Type", "image/jpeg");
+  http.addHeader("Connection", "keep-alive");
   int code = http.POST(fb->buf, fb->len);
   bool ok = false;
   if (code == 200) {
@@ -164,12 +165,12 @@ void loop() {
     return;
   }
 
-  // --- STANDARD PIR MOTION-TRIGGERED STREAMING ---
+  // --- STANDARD PIR MOTION-TRIGGERED STREAMING (5 SECONDS) ---
   unsigned long now = millis();
 
-  // Motion seen: start or extend the streaming window
+  // Motion seen: start or extend the streaming window (5 seconds)
   if (digitalRead(PIR_PIN) == HIGH) {
-    if (!streaming) Serial.println("Motion detected, streaming started");
+    if (!streaming) Serial.println("Motion detected! 5-second streaming window started...");
     streaming = true;
     streamUntil = now + STREAM_HOLD_MS;
   }
@@ -178,7 +179,7 @@ void loop() {
     if (now > streamUntil) {
       streaming = false;
       setRelay(false);
-      Serial.println("No motion, streaming stopped");
+      Serial.println("5-second streaming window completed. Returning to standby.");
     } else {
       camera_fb_t* fb = esp_camera_fb_get();
       if (fb) {

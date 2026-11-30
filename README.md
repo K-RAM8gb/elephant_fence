@@ -113,7 +113,7 @@ python server/server.py
 - `n`: Manually force Relay/Buzzer OFF.
 - `q`: Quit server.
 
-All motion events are automatically recorded to `recordings/YYYYMMDD_HHMMSS.mp4`.
+All motion events and continuous streams are automatically recorded as 5-second video clips to `recordings/YYYYMMDD_HHMMSS.mp4`.
 
 ---
 

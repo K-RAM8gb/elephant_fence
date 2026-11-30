@@ -21,8 +21,9 @@ from ai import ElephantDetector, FenceStateMachine, FenceState, FrameResult
 # ---------- SETTINGS ----------
 RECORD = True              # save each motion event as a video file
 REC_DIR = str(PROJECT_ROOT / "recordings")
-REC_FPS = 8                # approximate frame rate of the incoming stream
-EVENT_GAP = 3.0            # seconds without frames = event ended
+REC_FPS = 10               # playback frame rate for saved 5-second videos
+VIDEO_DURATION = 5.0       # length of each recorded video clip in seconds (5-second videos)
+EVENT_GAP = 5.0            # seconds without frames = event ended
 
 app = Flask(__name__)
 
@@ -81,6 +82,81 @@ def run_server():
     app.run(host="0.0.0.0", port=5000, threaded=True, debug=False)
 
 
+class VideoClipRecorder:
+    """Records incoming ESP32 camera frames into standard 5-second video files."""
+
+    def __init__(self, rec_dir: str, clip_duration: float = 5.0, fps: int = 10):
+        self.rec_dir = rec_dir
+        self.clip_duration = clip_duration
+        self.fps = fps
+        self.clip_frames: list[tuple[float, np.ndarray]] = []
+        self.clip_start_time: float | None = None
+        self.active_filename: str | None = None
+        os.makedirs(self.rec_dir, exist_ok=True)
+
+    @property
+    def is_recording(self) -> bool:
+        return self.clip_start_time is not None
+
+    def get_status_text(self) -> str:
+        """Returns formatted status for HUD overlays."""
+        if not self.is_recording:
+            return ""
+        elapsed = min(self.clip_duration, time.time() - self.clip_start_time)
+        return f"REC [5s]: {elapsed:.1f}s / {self.clip_duration:.1f}s ({len(self.clip_frames)} frames)"
+
+    def add_frame(self, frame: np.ndarray, timestamp: float | None = None) -> None:
+        """Buffers an incoming frame and rolls over to a new clip every 5 seconds."""
+        now = timestamp if timestamp is not None else time.time()
+        if self.clip_start_time is None:
+            self.clip_start_time = now
+            self.active_filename = datetime.now().strftime("%Y%m%d_%H%M%S") + ".mp4"
+            print(f"[REC] Started 5-second video recording: {self.active_filename}")
+
+        self.clip_frames.append((now, frame))
+
+        # Once 5.0 seconds of stream have elapsed, finalize and roll over to the next 5s clip
+        if (now - self.clip_start_time) >= self.clip_duration:
+            self.save_clip()
+            self.clip_start_time = now
+            self.active_filename = datetime.now().strftime("%Y%m%d_%H%M%S") + ".mp4"
+            self.clip_frames = [(now, frame)]
+            print(f"[REC] Rolled over to next 5-second video: {self.active_filename}")
+
+    def finalize(self) -> None:
+        """Finalizes and saves the active 5-second video when stream becomes idle."""
+        if self.clip_frames:
+            self.save_clip()
+            self.clip_start_time = None
+            self.active_filename = None
+
+    def save_clip(self) -> None:
+        """Interpolates/paces raw frames so the output MP4 plays for exactly 5.0 seconds."""
+        if not self.clip_frames or not self.active_filename:
+            return
+
+        path = os.path.join(self.rec_dir, self.active_filename)
+        first_frame = self.clip_frames[0][1]
+        h, w = first_frame.shape[:2]
+
+        total_output_frames = int(self.fps * self.clip_duration)  # e.g. 10 * 5.0 = 50 frames
+        start_t = self.clip_frames[0][0]
+
+        writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), self.fps, (w, h))
+
+        idx = 0
+        for tick in range(total_output_frames):
+            tick_t = start_t + (tick / self.fps)
+            while idx + 1 < len(self.clip_frames) and self.clip_frames[idx + 1][0] <= tick_t:
+                idx += 1
+            writer.write(self.clip_frames[idx][1])
+
+        writer.release()
+        frame_count = len(self.clip_frames)
+        print(f"[REC] Saved 5-second video to {path} ({frame_count} stream frames paced to {total_output_frames} frames at {self.fps} FPS, duration: {self.clip_duration:.1f}s)")
+        self.clip_frames.clear()
+
+
 def render_standby_dashboard(local_ip: str, total_frames: int, webcam_active: bool) -> np.ndarray:
     """Renders an informative standby screen instead of a plain black frame."""
     canvas = np.zeros((480, 640, 3), dtype=np.uint8)
@@ -103,8 +179,8 @@ def render_standby_dashboard(local_ip: str, total_frames: int, webcam_active: bo
     line_h = 28
     hints = [
         f"• ESP32 frames received so far: {total_frames}",
-        "• ESP32 only streams when the PIR sensor detects motion",
-        "• Verify ESP32 is powered and connected to the same Wi-Fi",
+        "• Video recording: 5-second video clips saved to recordings/",
+        "• ESP32 streams 5-second video upon motion (or continuous test)",
         "• Check that SERVER_URL in esp32_cam.ino matches the IP above",
     ]
     for hint in hints:
@@ -159,7 +235,7 @@ def main():
         webcam_cap = cv2.VideoCapture(0)
         print("[INFO] Started in Webcam Simulation Mode.")
 
-    writer = None
+    recorder = VideoClipRecorder(rec_dir=REC_DIR, clip_duration=VIDEO_DURATION, fps=REC_FPS) if RECORD else None
 
     while True:
         with lock:
@@ -179,15 +255,9 @@ def main():
                     is_simulated = True
 
         if img is not None:
-            # 1. Record clean raw frame before overlaying graphics (only for real ESP32 events)
-            if RECORD and not is_simulated:
-                if writer is None:
-                    name = datetime.now().strftime("%Y%m%d_%H%M%S") + ".mp4"
-                    path = os.path.join(REC_DIR, name)
-                    h, w = img.shape[:2]
-                    writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), REC_FPS, (w, h))
-                    print(f"[REC] Started recording to {path}")
-                writer.write(img)
+            # 1. Record clean raw frame into 5-second video clips (only for real ESP32 events)
+            if recorder is not None and not is_simulated:
+                recorder.add_frame(img)
 
             # 2. Process frame with Elephant AI
             if auto_mode:
@@ -208,6 +278,15 @@ def main():
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
                 shown = manual_display
 
+            # If recording, draw 5-second recording indicator badge in top right corner
+            if recorder is not None and recorder.is_recording and not is_simulated:
+                rec_txt = recorder.get_status_text()
+                (tw, th), _ = cv2.getTextSize(rec_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
+                cv2.rectangle(shown, (shown.shape[1] - tw - 25, 10), (shown.shape[1] - 10, 36), (0, 0, 180), -1)
+                cv2.circle(shown, (shown.shape[1] - tw - 15, 23), 5, (0, 0, 255), -1)
+                cv2.putText(shown, rec_txt, (shown.shape[1] - tw - 5, 27),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1)
+
             # If this is webcam simulation, add an indicator banner at bottom
             if is_simulated:
                 cv2.rectangle(shown, (0, shown.shape[0] - 28), (shown.shape[1], shown.shape[0]), (0, 80, 180), -1)
@@ -224,10 +303,8 @@ def main():
                     buzzer_cmd = decision.fence_live
 
             shown = render_standby_dashboard(local_ip, frame_count, webcam_mode)
-            if writer is not None:
-                writer.release()
-                writer = None
-                print("[REC] Recording saved")
+            if recorder is not None and recorder.is_recording:
+                recorder.finalize()
 
         display = shown.copy()
         cv2.imshow("ESP32-S3 Camera - Smart Elephant Fence", display)
@@ -261,8 +338,8 @@ def main():
 
     if webcam_cap is not None:
         webcam_cap.release()
-    if writer is not None:
-        writer.release()
+    if recorder is not None:
+        recorder.finalize()
     cv2.destroyAllWindows()
 
 
