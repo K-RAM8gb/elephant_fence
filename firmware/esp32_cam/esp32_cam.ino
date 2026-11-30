@@ -5,7 +5,7 @@
 // ---------- USER SETTINGS ----------
 const char* WIFI_SSID  = "Yohash";
 const char* WIFI_PASS  = "12345678";
-const char* SERVER_URL = "http://172.20.10.4:5000/frame";  // your computer's IP
+const char* SERVER_URL = "http://172.20.10.2:5000/frame";  // your computer's IP (updated to match 172.20.10.2)
 
 #define PIR_PIN    1
 #define RELAY_PIN  2
