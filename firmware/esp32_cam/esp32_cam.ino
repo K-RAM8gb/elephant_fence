@@ -1,11 +1,12 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include "esp_camera.h"
+#include "passwords.h"
 
 // ---------- USER SETTINGS ----------
-const char* WIFI_SSID  = "Yohash";
-const char* WIFI_PASS  = "12345678";
-const char* SERVER_URL = "http://172.20.10.2:5000/frame";  // your computer's IP (updated to match 172.20.10.2)
+const char* WIFI_SSID  = WIFI_Name;
+const char* WIFI_PASS  = WIFI_PASSWORD;
+const char* SERVER_URL = API_ENDPOINT;
 
 // Set to true to bypass the PIR motion sensor and stream video continuously (server records consecutive 5-second clips).
 // Set to false for standard motion-triggered 5-second video streaming upon PIR detection in field deployment.
