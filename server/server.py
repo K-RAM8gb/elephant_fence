@@ -23,15 +23,17 @@ RECORD = True              # save each motion event as a video file
 REC_DIR = str(PROJECT_ROOT / "recordings")
 REC_FPS = 10               # playback frame rate for saved 5-second videos
 VIDEO_DURATION = 5.0       # length of each recorded video clip in seconds (5-second videos)
-EVENT_GAP = 5.0            # seconds without frames = event ended
+EVENT_GAP = 2.0            # seconds without frames = event ended
 
 app = Flask(__name__)
 
 lock = threading.Lock()
+fsm_lock = threading.Lock()
 latest_frame = None
 new_frame = False
 last_frame_time = 0.0
 total_frames_received = 0
+sleep_requested = False
 
 buzzer_cmd = False
 auto_mode = True           # Elephant AI auto-mode enabled by default
@@ -39,7 +41,7 @@ auto_mode = True           # Elephant AI auto-mode enabled by default
 # Initialize AI detector and state machine (uses bundled yolo26n.pt by default)
 print("Initializing Elephant AI detector and state machine...")
 detector = ElephantDetector(elephant_conf=0.45)
-fsm = FenceStateMachine(cooldown_s=10.0)
+fsm = FenceStateMachine(cooldown_s=10.0, verify_timeout_s=2.0)
 
 
 def get_local_ip() -> str:
@@ -54,9 +56,50 @@ def get_local_ip() -> str:
         return "127.0.0.1"
 
 
+@app.route("/health", methods=["GET"])
+def health():
+    with fsm_lock:
+        state_val = fsm.state.value
+    with lock:
+        return jsonify(
+            status="ok",
+            state=state_val,
+            buzzer=buzzer_cmd,
+            total_frames=total_frames_received,
+        )
+
+
+@app.route("/sleep", methods=["POST"])
+def sleep_notify():
+    """Called by ESP32 when its 5-second motion scan finishes without triggering."""
+    global buzzer_cmd, sleep_requested
+
+    # Allow the main loop a brief moment to finish inference on the final queued frame
+    deadline = time.time() + 0.3
+    while time.time() < deadline:
+        with lock:
+            if not new_frame:
+                break
+        time.sleep(0.02)
+
+    with fsm_lock:
+        if auto_mode and fsm.state == FenceState.VERIFYING:
+            fsm.reset_to_standby()
+            with lock:
+                buzzer_cmd = False
+            print("[AI EVENT] 5s scan complete (no elephant) -> AI sleeping (STANDBY)")
+        state_val = fsm.state.value
+
+    with lock:
+        sleep_requested = True
+        cmd = buzzer_cmd
+
+    return jsonify(status="sleeping" if not cmd else "active", state=state_val, buzzer=cmd)
+
+
 @app.route("/frame", methods=["POST"])
 def frame():
-    global latest_frame, new_frame, last_frame_time, buzzer_cmd, total_frames_received
+    global latest_frame, new_frame, last_frame_time, buzzer_cmd, total_frames_received, sleep_requested
 
     data = np.frombuffer(request.get_data(), np.uint8)
     img = cv2.imdecode(data, cv2.IMREAD_COLOR)
@@ -64,18 +107,22 @@ def frame():
         return jsonify(buzzer=False), 400
 
     now = time.time()
+    with fsm_lock:
+        state_val = fsm.state.value
     with lock:
         # A gap in frames means this is a new motion event
         if now - last_frame_time > EVENT_GAP:
-            print(f"\n[EVENT] Motion event started! Incoming ESP32 stream...")
-            buzzer_cmd = False
+            print("\n[EVENT] Motion event started! Incoming ESP32 stream...")
+            if auto_mode and state_val == FenceState.STANDBY.value:
+                buzzer_cmd = False
         last_frame_time = now
         latest_frame = img
         new_frame = True
+        sleep_requested = False
         total_frames_received += 1
         cmd = buzzer_cmd
 
-    return jsonify(buzzer=cmd)
+    return jsonify(buzzer=cmd, state=state_val)
 
 
 def run_server():
@@ -236,13 +283,14 @@ def main():
         print("[INFO] Started in Webcam Simulation Mode.")
 
     recorder = VideoClipRecorder(rec_dir=REC_DIR, clip_duration=VIDEO_DURATION, fps=REC_FPS) if RECORD else None
+    shown = render_standby_dashboard(local_ip, 0, webcam_mode)
 
     while True:
         with lock:
             img = latest_frame.copy() if (latest_frame is not None and new_frame) else None
             if img is not None:
                 new_frame = False
-            idle = (time.time() - last_frame_time) > EVENT_GAP
+            idle = sleep_requested or ((time.time() - last_frame_time) > EVENT_GAP)
             frame_count = total_frames_received
 
         # If in webcam simulation mode and no live ESP32 stream is arriving
@@ -262,7 +310,8 @@ def main():
             # 2. Process frame with Elephant AI
             if auto_mode:
                 result = detector.detect(img)
-                decision = fsm.update(motion_active=True, frame_result=result)
+                with fsm_lock:
+                    decision = fsm.update(motion_active=True, frame_result=result)
                 if decision.event_log:
                     print(f"[AI EVENT] {decision.event_log}")
 
@@ -295,7 +344,8 @@ def main():
 
         elif idle:
             # When camera is quiet, update state machine so cooldown timers expire cleanly
-            decision = fsm.update(motion_active=False, frame_result=None)
+            with fsm_lock:
+                decision = fsm.update(motion_active=False, frame_result=None)
             if decision.event_log:
                 print(f"[AI EVENT] {decision.event_log}")
             with lock:

@@ -245,16 +245,23 @@ class FenceStateMachine:
 
         # 1. STANDBY -> VERIFYING when PIR triggers
         if self.state == FenceState.STANDBY:
-            if motion_active:
-                self.state = FenceState.VERIFYING
-                self._window.clear()
-                event_log = "PIR motion detected -> AI verification started"
-            return DecisionOutput(
-                state=self.state,
-                fence_live=False,
-                command=command,
-                event_log=event_log,
-            )
+            if not motion_active:
+                return DecisionOutput(
+                    state=self.state,
+                    fence_live=False,
+                    command=command,
+                    event_log=event_log,
+                )
+            self.state = FenceState.VERIFYING
+            self._window.clear()
+            event_log = "PIR motion detected -> AI verification started"
+            if frame_result is None:
+                return DecisionOutput(
+                    state=self.state,
+                    fence_live=False,
+                    command=command,
+                    event_log=event_log,
+                )
 
         # Record frame inference result into sliding confirmation window
         elephant_seen = bool(frame_result and frame_result.elephant_detected)
@@ -326,3 +333,8 @@ class FenceStateMachine:
             cooldown_remaining_s=cooldown_rem,
             hits_in_window=hits,
         )
+
+    def reset_to_standby(self) -> None:
+        """Immediately return to STANDBY and clear the confirmation window."""
+        self.state = FenceState.STANDBY
+        self._window.clear()
