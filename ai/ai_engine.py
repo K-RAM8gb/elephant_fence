@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 import time
 from typing import List, Optional, Tuple
 
@@ -59,17 +60,23 @@ class DecisionOutput:
     hits_in_window: int = 0
 
 
+DEFAULT_MODEL_PATH = Path(__file__).resolve().parent / "models" / "yolo26n.pt"
+
+
 class ElephantDetector:
     """Offline YOLO26n detector with target vs. non-target filtering."""
 
     def __init__(
         self,
-        model_path: str = "models/yolo26n.pt",
+        model_path: Optional[str] = None,
         elephant_conf: float = 0.45,
         non_target_conf: float = 0.40,
         imgsz: int = 480,
         device: str = "cpu",
     ) -> None:
+        if model_path is None or not Path(model_path).exists():
+            model_path = str(DEFAULT_MODEL_PATH)
+
         self.model = YOLO(model_path, task="detect")
         self.elephant_conf = elephant_conf
         self.non_target_conf = non_target_conf

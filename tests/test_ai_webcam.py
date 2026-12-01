@@ -1,14 +1,21 @@
 import argparse
+import sys
 import time
+from pathlib import Path
 import cv2
 
-from ai_engine import ElephantDetector, FenceState, FenceStateMachine, FrameResult
+# Ensure project root is in sys.path
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from ai import ElephantDetector, FenceState, FenceStateMachine, FrameResult
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Offline Smart-Fence AI Test Harness")
     parser.add_argument("--source", default="0", help="Webcam index (0), video path, or ESP32 MJPEG URL")
-    parser.add_argument("--model", default="models/yolo26n.pt", help="Path to .pt or OpenVINO model dir")
+    parser.add_argument("--model", default=None, help="Path to .pt or OpenVINO model dir (defaults to bundled yolo26n.pt)")
     parser.add_argument("--conf", type=float, default=0.45, help="Elephant confidence threshold")
     parser.add_argument("--imgsz", type=int, default=480, help="Inference resolution (320, 480, or 640)")
     parser.add_argument("--cooldown", type=float, default=10.0, help="Auto-cooldown seconds")
