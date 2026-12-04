@@ -1,47 +1,58 @@
 import argparse
+from collections import deque
+from datetime import datetime
+import logging
 import os
+from pathlib import Path
 import socket
 import sys
 import threading
 import time
-from datetime import datetime
-from pathlib import Path
 
 import cv2
 import numpy as np
-from flask import Flask, request, jsonify
+from flask import Flask, jsonify, request
+from werkzeug.serving import WSGIRequestHandler
 
 # Locate project root and import AI components
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from ai import ElephantDetector, FenceStateMachine, FenceState, FrameResult
+from ai import DecisionOutput, ElephantDetector, FenceState, FenceStateMachine, FrameResult
+
+# Keep HTTP/1.1 persistent connections open so the ESP32 reuses its TCP socket
+WSGIRequestHandler.protocol_version = "HTTP/1.1"
+logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
 # ---------- SETTINGS ----------
-RECORD = True              # save each motion event as a video file
+RECORD = True                    # Save event-only video clips when fence is LIVE/COOLDOWN
 REC_DIR = str(PROJECT_ROOT / "recordings")
-REC_FPS = 10               # playback frame rate for saved 5-second videos
-VIDEO_DURATION = 5.0       # length of each recorded video clip in seconds (5-second videos)
-EVENT_GAP = 2.0            # seconds without frames = event ended
+REC_FPS = 10                     # Playback frame rate for saved 5-second clips
+VIDEO_DURATION = 5.0             # Length of each recorded video clip in seconds
+PRE_EVENT_BUFFER_S = 2.0         # Seconds of pre-event frames buffered before LIVE
+MIN_MONITOR_INTERVAL_S = 0.28    # ~3.5 FPS throttling in idle MONITORING to save thermals
+STREAM_IDLE_TIMEOUT_S = 5.0      # Tick FSM when no ESP32 frame arrives for >5s
 
 app = Flask(__name__)
 
 lock = threading.Lock()
 fsm_lock = threading.Lock()
+
 latest_frame = None
 new_frame = False
 last_frame_time = 0.0
 total_frames_received = 0
-sleep_requested = False
 
-buzzer_cmd = False
-auto_mode = True           # Elephant AI auto-mode enabled by default
+fence_cmd = False
+current_state = FenceState.MONITORING.value
+current_alert_seq = 0
+auto_mode = True                 # Elephant AI auto-mode enabled by default
 
-# Initialize AI detector and state machine (uses bundled yolo26n.pt by default)
-print("Initializing Elephant AI detector and state machine...")
+# Initialize AI detector (auto-prefers OpenVINO export when available) and 3-state FSM
+print("Initializing Elephant AI detector and 3-state FSM...")
 detector = ElephantDetector(elephant_conf=0.45)
-fsm = FenceStateMachine(cooldown_s=10.0, verify_timeout_s=2.0)
+fsm = FenceStateMachine(cooldown_s=10.0)
 
 
 def get_local_ip() -> str:
@@ -58,79 +69,48 @@ def get_local_ip() -> str:
 
 @app.route("/health", methods=["GET"])
 def health():
-    with fsm_lock:
-        state_val = fsm.state.value
     with lock:
         return jsonify(
             status="ok",
-            state=state_val,
-            buzzer=buzzer_cmd,
+            fence=fence_cmd,
+            state=current_state,
+            alert_seq=current_alert_seq,
             total_frames=total_frames_received,
+            auto_mode=auto_mode,
         )
-
-
-@app.route("/sleep", methods=["POST"])
-def sleep_notify():
-    """Called by ESP32 when its 5-second motion scan finishes without triggering."""
-    global buzzer_cmd, sleep_requested
-
-    # Allow the main loop a brief moment to finish inference on the final queued frame
-    deadline = time.time() + 0.3
-    while time.time() < deadline:
-        with lock:
-            if not new_frame:
-                break
-        time.sleep(0.02)
-
-    with fsm_lock:
-        if auto_mode and fsm.state == FenceState.VERIFYING:
-            fsm.reset_to_standby()
-            with lock:
-                buzzer_cmd = False
-            print("[AI EVENT] 5s scan complete (no elephant) -> AI sleeping (STANDBY)")
-        state_val = fsm.state.value
-
-    with lock:
-        sleep_requested = True
-        cmd = buzzer_cmd
-
-    return jsonify(status="sleeping" if not cmd else "active", state=state_val, buzzer=cmd)
 
 
 @app.route("/frame", methods=["POST"])
 def frame():
-    global latest_frame, new_frame, last_frame_time, buzzer_cmd, total_frames_received, sleep_requested
+    global latest_frame, new_frame, last_frame_time, total_frames_received
 
     data = np.frombuffer(request.get_data(), np.uint8)
     img = cv2.imdecode(data, cv2.IMREAD_COLOR)
     if img is None:
-        return jsonify(buzzer=False), 400
+        with lock:
+            return jsonify(fence=fence_cmd, state=current_state, alert_seq=current_alert_seq), 400
 
     now = time.time()
-    with fsm_lock:
-        state_val = fsm.state.value
     with lock:
-        # A gap in frames means this is a new motion event
-        if now - last_frame_time > EVENT_GAP:
-            print("\n[EVENT] Motion event started! Incoming ESP32 stream...")
-            if auto_mode and state_val == FenceState.STANDBY.value:
-                buzzer_cmd = False
+        if last_frame_time == 0.0 or (now - last_frame_time) > STREAM_IDLE_TIMEOUT_S:
+            print("\n[STREAM] ESP32 camera stream connected.")
         last_frame_time = now
         latest_frame = img
         new_frame = True
-        sleep_requested = False
         total_frames_received += 1
-        cmd = buzzer_cmd
+        cmd = fence_cmd
+        state_val = current_state
+        seq_val = current_alert_seq
 
-    return jsonify(buzzer=cmd, state=state_val)
+    return jsonify(fence=cmd, state=state_val, alert_seq=seq_val)
 
 
-def run_server():
+def run_server() -> None:
     app.run(host="0.0.0.0", port=5000, threaded=True, debug=False)
 
 
 class VideoClipRecorder:
-    """Records incoming ESP32 camera frames into standard 5-second video files."""
+    """Records event camera frames into standard 5-second MP4 video files."""
 
     def __init__(self, rec_dir: str, clip_duration: float = 5.0, fps: int = 10):
         self.rec_dir = rec_dir
@@ -153,32 +133,32 @@ class VideoClipRecorder:
         return f"REC [5s]: {elapsed:.1f}s / {self.clip_duration:.1f}s ({len(self.clip_frames)} frames)"
 
     def add_frame(self, frame: np.ndarray, timestamp: float | None = None) -> None:
-        """Buffers an incoming frame and rolls over to a new clip every 5 seconds."""
+        """Buffers an incoming frame and rolls over to a new clip every clip_duration seconds."""
         now = timestamp if timestamp is not None else time.time()
         if self.clip_start_time is None:
             self.clip_start_time = now
             self.active_filename = datetime.now().strftime("%Y%m%d_%H%M%S") + ".mp4"
-            print(f"[REC] Started 5-second video recording: {self.active_filename}")
+            print(f"[REC] Started 5-second event recording: {self.active_filename}")
 
         self.clip_frames.append((now, frame))
 
-        # Once 5.0 seconds of stream have elapsed, finalize and roll over to the next 5s clip
+        # Once clip_duration seconds of stream have elapsed, finalize and roll over
         if (now - self.clip_start_time) >= self.clip_duration:
             self.save_clip()
             self.clip_start_time = now
             self.active_filename = datetime.now().strftime("%Y%m%d_%H%M%S") + ".mp4"
             self.clip_frames = [(now, frame)]
-            print(f"[REC] Rolled over to next 5-second video: {self.active_filename}")
+            print(f"[REC] Rolled over to next 5-second clip: {self.active_filename}")
 
     def finalize(self) -> None:
-        """Finalizes and saves the active 5-second video when stream becomes idle."""
+        """Finalizes and saves the active clip when an event or stream ends."""
         if self.clip_frames:
             self.save_clip()
-            self.clip_start_time = None
-            self.active_filename = None
+        self.clip_start_time = None
+        self.active_filename = None
 
     def save_clip(self) -> None:
-        """Interpolates/paces raw frames so the output MP4 plays for exactly 5.0 seconds."""
+        """Interpolates/paces raw frames so the output MP4 plays for exactly clip_duration seconds."""
         if not self.clip_frames or not self.active_filename:
             return
 
@@ -186,7 +166,7 @@ class VideoClipRecorder:
         first_frame = self.clip_frames[0][1]
         h, w = first_frame.shape[:2]
 
-        total_output_frames = int(self.fps * self.clip_duration)  # e.g. 10 * 5.0 = 50 frames
+        total_output_frames = int(self.fps * self.clip_duration)
         start_t = self.clip_frames[0][0]
 
         writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), self.fps, (w, h))
@@ -200,61 +180,115 @@ class VideoClipRecorder:
 
         writer.release()
         frame_count = len(self.clip_frames)
-        print(f"[REC] Saved 5-second video to {path} ({frame_count} stream frames paced to {total_output_frames} frames at {self.fps} FPS, duration: {self.clip_duration:.1f}s)")
+        print(
+            f"[REC] Saved 5-second video to {path} "
+            f"({frame_count} stream frames paced to {total_output_frames} frames at {self.fps} FPS)"
+        )
         self.clip_frames.clear()
 
 
-def render_standby_dashboard(local_ip: str, total_frames: int, webcam_active: bool) -> np.ndarray:
-    """Renders an informative standby screen instead of a plain black frame."""
+def render_standby_dashboard(
+    local_ip: str,
+    total_frames: int,
+    state_str: str,
+    fence_live: bool,
+    alert_seq: int,
+) -> np.ndarray:
+    """Renders an informative monitoring screen when waiting for ESP32 frames."""
     canvas = np.zeros((480, 640, 3), dtype=np.uint8)
 
     # Top title bar
     cv2.rectangle(canvas, (0, 0), (640, 48), (35, 35, 35), -1)
-    cv2.putText(canvas, "SMART ELEPHANT FENCE - EDGE SERVER", (15, 32),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 220, 255), 2)
+    cv2.putText(
+        canvas,
+        "SMART ELEPHANT FENCE - EDGE SERVER (ALWAYS-ON)",
+        (15, 32),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.58,
+        (0, 220, 255),
+        2,
+    )
 
     # Status box
-    cv2.rectangle(canvas, (20, 70), (620, 160), (45, 25, 20), -1)
-    cv2.rectangle(canvas, (20, 70), (620, 160), (0, 140, 255), 1)
-    cv2.putText(canvas, "STATUS: STANDBY (Waiting for ESP32 stream)", (35, 105),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 255, 255), 2)
-    cv2.putText(canvas, f"Server URL: http://{local_ip}:5000/frame", (35, 138),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0, 255, 120), 2)
+    box_border = (0, 0, 255) if fence_live else (0, 140, 255)
+    cv2.rectangle(canvas, (20, 68), (620, 168), (45, 25, 20), -1)
+    cv2.rectangle(canvas, (20, 68), (620, 168), box_border, 1)
+    cv2.putText(
+        canvas,
+        f"STATE: {state_str} | FENCE: {'LIVE' if fence_live else 'SAFE'} | SEQ: {alert_seq}",
+        (35, 102),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.58,
+        (255, 255, 255),
+        2,
+    )
+    cv2.putText(
+        canvas,
+        f"Endpoint: http://{local_ip}:5000/frame (Waiting for stream)",
+        (35, 136),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.52,
+        (0, 255, 120),
+        2,
+    )
 
     # Guidance details
-    y = 195
+    y = 198
     line_h = 28
     hints = [
-        f"• ESP32 frames received so far: {total_frames}",
-        "• Video recording: 5-second video clips saved to recordings/",
-        "• ESP32 streams 5-second video upon motion (or continuous test)",
-        "• Check that SERVER_URL in esp32_cam.ino matches the IP above",
+        f"- ESP32 frames received: {total_frames}",
+        "- Adaptive YOLO26n: ~3.5 FPS monitoring, full speed on detection",
+        "- Event-only recording: clips saved to recordings/ when LIVE",
+        "- Ensure API_ENDPOINT in passwords.h matches the URL above",
     ]
     for hint in hints:
-        cv2.putText(canvas, hint, (25, y), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (200, 200, 200), 1)
+        cv2.putText(canvas, hint, (25, y), cv2.FONT_HERSHEY_SIMPLEX, 0.47, (200, 200, 200), 1)
         y += line_h
 
     # Quick test prompt box
     y += 10
     cv2.rectangle(canvas, (20, y), (620, y + 60), (25, 45, 25), -1)
     cv2.rectangle(canvas, (20, y), (620, y + 60), (0, 200, 0), 1)
-    cv2.putText(canvas, "NO ESP32 CONNECTED RIGHT NOW?", (35, y + 25),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.52, (100, 255, 100), 2)
-    cv2.putText(canvas, "Press [W] to test using your PC webcam!", (35, y + 48),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.putText(
+        canvas,
+        "NO ESP32 CONNECTED RIGHT NOW?",
+        (35, y + 25),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.52,
+        (100, 255, 100),
+        2,
+    )
+    cv2.putText(
+        canvas,
+        "Press [W] to test using your PC webcam!",
+        (35, y + 48),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (255, 255, 255),
+        2,
+    )
 
     # Footer controls
     cv2.rectangle(canvas, (0, 445), (640, 480), (30, 30, 30), -1)
-    footer = "Keys: [W] Webcam Test | [A] AI Auto-Mode | [B/N] Relay ON/OFF | [Q] Quit"
+    footer = "Keys: [W] Webcam | [A] AI Auto | [B] Fence ON | [N] Fence OFF | [Q] Quit"
     cv2.putText(canvas, footer, (15, 468), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 180, 180), 1)
 
     return canvas
 
 
-def main():
-    global buzzer_cmd, auto_mode, new_frame
+def _trim_pre_event_buffer(
+    buf: deque[tuple[float, np.ndarray]],
+    now_wall: float,
+    max_age_s: float = PRE_EVENT_BUFFER_S,
+) -> None:
+    while buf and (now_wall - buf[0][0]) > max_age_s:
+        buf.popleft()
 
-    parser = argparse.ArgumentParser(description="Elephant Fence Backend Edge Server")
+
+def main() -> None:
+    global fence_cmd, current_state, current_alert_seq, auto_mode, new_frame
+
+    parser = argparse.ArgumentParser(description="Elephant Fence Always-On Edge Server")
     parser.add_argument("--webcam", action="store_true", help="Start directly with local webcam simulation")
     args, _ = parser.parse_known_args()
 
@@ -265,14 +299,14 @@ def main():
 
     threading.Thread(target=run_server, daemon=True).start()
     print("=" * 65)
-    print("  SMART ELEPHANT FENCE - CENTRAL SERVER")
+    print("  SMART ELEPHANT FENCE - ALWAYS-ON EDGE SERVER")
     print(f"  Listening on: http://{local_ip}:5000/frame")
     print("=" * 65)
     print("Controls:")
     print("  w : Toggle Local PC Webcam Simulation Mode")
     print("  a : Toggle Elephant AI Auto-Mode (ON by default)")
-    print("  b : Force Relay/Buzzer ON")
-    print("  n : Force Relay/Buzzer OFF")
+    print("  b : Force Fence ON (pauses AI Auto-Mode)")
+    print("  n : Force Fence OFF (pauses AI Auto-Mode)")
     print("  q : Quit Server")
     print("=" * 65)
 
@@ -283,19 +317,36 @@ def main():
         print("[INFO] Started in Webcam Simulation Mode.")
 
     recorder = VideoClipRecorder(rec_dir=REC_DIR, clip_duration=VIDEO_DURATION, fps=REC_FPS) if RECORD else None
-    shown = render_standby_dashboard(local_ip, 0, webcam_mode)
+    pre_event_buffer: deque[tuple[float, np.ndarray]] = deque(maxlen=60)
+
+    last_inference_ts = 0.0
+    last_result = FrameResult([], False, 0.0, [], 0.0)
+    last_decision = DecisionOutput(
+        state=FenceState.MONITORING,
+        fence_live=False,
+        alert_seq=0,
+    )
+    prev_fence_live = False
+
+    shown = render_standby_dashboard(local_ip, 0, current_state, fence_cmd, current_alert_seq)
 
     while True:
+        now_wall = time.time()
+        now_mono = time.monotonic()
+
         with lock:
             img = latest_frame.copy() if (latest_frame is not None and new_frame) else None
             if img is not None:
                 new_frame = False
-            idle = sleep_requested or ((time.time() - last_frame_time) > EVENT_GAP)
+            stream_idle = last_frame_time == 0.0 or (now_wall - last_frame_time) > STREAM_IDLE_TIMEOUT_S
             frame_count = total_frames_received
+            live_cmd = fence_cmd
+            state_snapshot = current_state
+            seq_snapshot = current_alert_seq
 
-        # If in webcam simulation mode and no live ESP32 stream is arriving
+        # Webcam simulation fallback when no live ESP32 stream is arriving
         is_simulated = False
-        if img is None and webcam_mode and idle:
+        if img is None and webcam_mode and stream_idle:
             if webcam_cap is not None and webcam_cap.isOpened():
                 ret, sim_frame = webcam_cap.read()
                 if ret:
@@ -303,63 +354,128 @@ def main():
                     is_simulated = True
 
         if img is not None:
-            # 1. Record clean raw frame into 5-second video clips (only for real ESP32 events)
-            if recorder is not None and not is_simulated:
-                recorder.add_frame(img)
-
-            # 2. Process frame with Elephant AI
             if auto_mode:
-                result = detector.detect(img)
                 with fsm_lock:
-                    decision = fsm.update(motion_active=True, frame_result=result)
-                if decision.event_log:
-                    print(f"[AI EVENT] {decision.event_log}")
+                    should_throttle = (
+                        fsm.state == FenceState.MONITORING and sum(fsm._window) == 0
+                    )
 
-                with lock:
-                    buzzer_cmd = decision.fence_live
+                if not should_throttle or (now_mono - last_inference_ts) >= MIN_MONITOR_INTERVAL_S:
+                    result = detector.detect(img)
+                    last_inference_ts = time.monotonic()
+                    with fsm_lock:
+                        decision = fsm.update(frame_result=result)
+                    last_result = result
+                    last_decision = decision
 
-                shown = detector.draw_overlay(img, result, decision)
+                    if decision.event_log:
+                        print(f"[AI EVENT] {decision.event_log} (alert_seq={decision.alert_seq})")
+
+                    with lock:
+                        fence_cmd = decision.fence_live
+                        current_state = decision.state.value
+                        current_alert_seq = decision.alert_seq
+                else:
+                    # Throttled frame in idle MONITORING: reuse last decision without burning CPU
+                    result = FrameResult([], False, 0.0, [], last_result.inference_ms)
+                    decision = last_decision
+
+                # Event-only video recording (with 2s pre-event buffer flush on LIVE entry)
+                if recorder is not None and not is_simulated:
+                    if decision.fence_live:
+                        if not prev_fence_live and pre_event_buffer:
+                            _trim_pre_event_buffer(pre_event_buffer, now_wall)
+                            for buf_ts, buf_frame in pre_event_buffer:
+                                recorder.add_frame(buf_frame, timestamp=buf_ts)
+                            pre_event_buffer.clear()
+                        recorder.add_frame(img, timestamp=now_wall)
+                    else:
+                        if recorder.is_recording:
+                            recorder.finalize()
+                        pre_event_buffer.append((now_wall, img))
+                        _trim_pre_event_buffer(pre_event_buffer, now_wall)
+
+                prev_fence_live = decision.fence_live
+                shown = detector.draw_overlay(img, result, decision, window_size=fsm.window_size)
             else:
                 manual_display = img.copy()
-                status = f"MANUAL MODE | BUZZER: {'ON' if buzzer_cmd else 'OFF'}"
-                color = (0, 0, 255) if buzzer_cmd else (0, 255, 0)
-                cv2.putText(manual_display, status, (10, 30),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+                status = f"MANUAL MODE | FENCE: {'ON' if live_cmd else 'OFF'} | SEQ: {seq_snapshot}"
+                color = (0, 0, 255) if live_cmd else (0, 255, 0)
+                cv2.putText(
+                    manual_display,
+                    status,
+                    (10, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.65,
+                    color,
+                    2,
+                )
                 shown = manual_display
+                if recorder is not None and not is_simulated:
+                    if live_cmd:
+                        recorder.add_frame(img, timestamp=now_wall)
+                    elif recorder.is_recording:
+                        recorder.finalize()
 
-            # If recording, draw 5-second recording indicator badge in top right corner
+            # Recording indicator badge in top-right corner
             if recorder is not None and recorder.is_recording and not is_simulated:
                 rec_txt = recorder.get_status_text()
-                (tw, th), _ = cv2.getTextSize(rec_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
+                (tw, _), _ = cv2.getTextSize(rec_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
                 cv2.rectangle(shown, (shown.shape[1] - tw - 25, 10), (shown.shape[1] - 10, 36), (0, 0, 180), -1)
                 cv2.circle(shown, (shown.shape[1] - tw - 15, 23), 5, (0, 0, 255), -1)
-                cv2.putText(shown, rec_txt, (shown.shape[1] - tw - 5, 27),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1)
+                cv2.putText(
+                    shown,
+                    rec_txt,
+                    (shown.shape[1] - tw - 5, 27),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.48,
+                    (255, 255, 255),
+                    1,
+                )
 
-            # If this is webcam simulation, add an indicator banner at bottom
+            # Webcam simulation banner at bottom
             if is_simulated:
                 cv2.rectangle(shown, (0, shown.shape[0] - 28), (shown.shape[1], shown.shape[0]), (0, 80, 180), -1)
-                cv2.putText(shown, "WEBCAM SIMULATION (Press 'w' to exit back to ESP32 standby)",
-                            (10, shown.shape[0] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+                cv2.putText(
+                    shown,
+                    "WEBCAM SIMULATION (Press 'w' to exit back to ESP32 monitoring)",
+                    (10, shown.shape[0] - 8),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5,
+                    (255, 255, 255),
+                    1,
+                )
 
-        elif idle:
-            # When camera is quiet, update state machine so cooldown timers expire cleanly
-            with fsm_lock:
-                decision = fsm.update(motion_active=False, frame_result=None)
-            if decision.event_log:
-                print(f"[AI EVENT] {decision.event_log}")
-            with lock:
-                if auto_mode:
-                    buzzer_cmd = decision.fence_live
+        elif stream_idle:
+            # No ESP32 frame for >5s: tick FSM so LIVE/COOLDOWN expires cleanly
+            if auto_mode:
+                with fsm_lock:
+                    decision = fsm.update(frame_result=None)
+                last_decision = decision
+                if decision.event_log:
+                    print(f"[AI EVENT] {decision.event_log} (alert_seq={decision.alert_seq})")
+                with lock:
+                    fence_cmd = decision.fence_live
+                    current_state = decision.state.value
+                    current_alert_seq = decision.alert_seq
+                    live_cmd = fence_cmd
+                    state_snapshot = current_state
+                    seq_snapshot = current_alert_seq
+                prev_fence_live = decision.fence_live
 
-            shown = render_standby_dashboard(local_ip, frame_count, webcam_mode)
             if recorder is not None and recorder.is_recording:
                 recorder.finalize()
+            pre_event_buffer.clear()
 
-        display = shown.copy()
-        cv2.imshow("ESP32-S3 Camera - Smart Elephant Fence", display)
+            shown = render_standby_dashboard(local_ip, frame_count, state_snapshot, live_cmd, seq_snapshot)
+            time.sleep(0.02)
+        else:
+            # Brief pause (<5s) between ESP32 frames: keep displaying last frame
+            time.sleep(0.005)
 
-        key = cv2.waitKey(30) & 0xFF
+        cv2.imshow("ESP32-S3 Camera - Smart Elephant Fence", shown)
+
+        key = cv2.waitKey(1) & 0xFF
         if key == ord("q"):
             print("Shutting down server...")
             break
@@ -375,13 +491,23 @@ def main():
                     webcam_cap = None
                 print("[MODE] Webcam Simulation: DISABLED (Waiting for ESP32)")
         elif key == ord("b"):
+            auto_mode = False
             with lock:
-                buzzer_cmd = True
-            print("[MANUAL] Buzzer forced ON")
+                if not fence_cmd:
+                    current_alert_seq += 1
+                fence_cmd = True
+                current_state = FenceState.LIVE.value
+            print("[MANUAL] Fence forced ON (AI Auto-Mode paused; press [A] to resume)")
         elif key == ord("n"):
+            auto_mode = False
+            with fsm_lock:
+                fsm.reset_to_monitoring()
             with lock:
-                buzzer_cmd = False
-            print("[MANUAL] Buzzer forced OFF")
+                if fence_cmd:
+                    current_alert_seq += 1
+                fence_cmd = False
+                current_state = FenceState.MONITORING.value
+            print("[MANUAL] Fence forced OFF (AI Auto-Mode paused; press [A] to resume)")
         elif key == ord("a"):
             auto_mode = not auto_mode
             print(f"[MODE] Elephant AI Auto-Mode: {'ENABLED' if auto_mode else 'DISABLED'}")
