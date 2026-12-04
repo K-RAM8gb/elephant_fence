@@ -87,21 +87,24 @@ elephant_fence/
 > - **Never** power up or transmit on an SX1278 Ra-02 without a 433 MHz antenna (or 17.3 cm solid wire quarter-wave whip) connected.
 > - Power both SX1278 modules strictly from **3.3V** (never 5V).
 
-### 1. Fence Node — ESP32-S3-CAM (`fence_node.ino`)
-Arduino IDE settings: **ESP32S3 Dev Module**, **PSRAM: OPI PSRAM**.
+### 1. Fence Node — ESP32-S3-CAM N16R8 (`fence_node.ino`)
+> **Built-in Camera & Flashing Note:**
+> - The **OV3660** camera is built into the ESP32-S3-CAM board (no external camera wiring required; GPIOs **`4–13`** and **`15–18`** are reserved internally).
+> - Plug your USB-C cable into the board's **UART / TTL** port (not the **OTG** port) for standard Serial Monitor output at **`115200` baud**.
+> - **Arduino IDE Settings:** `ESP32S3 Dev Module`, **Flash Size:** `16MB`, **PSRAM:** `OPI PSRAM`.
 
 | Component | Pin / Signal | ESP32-S3 GPIO | Notes |
 |---|---|---|---|
 | **5V Relay Module** | `IN` | `GPIO 2` | Active-LOW (`RELAY_ACTIVE_LOW = true`), safe OFF at boot |
-| **OV3660 Camera** | `XCLK / SIOD / SIOC` | `15 / 4 / 5` | Verified ESP32-S3-CAM SCCB/clock pins |
-| **OV3660 Camera** | `VSYNC / HREF / PCLK` | `6 / 7 / 13` | Verified frame sync & pixel clock |
-| **OV3660 Camera** | `Y9..Y2` | `16, 17, 18, 12, 10, 8, 9, 11` | 8-bit parallel data bus (`FRAMESIZE_VGA`, PSRAM) |
-| **SX1278 Ra-02 (LoRa)** | `SCK` | `GPIO 39` | Verify against carrier board headers; avoids `4-18`, `33-37`, `19-20`, `0/3/45/46`, `2` |
-| **SX1278 Ra-02 (LoRa)** | `MISO` | `GPIO 40` | Configurable `#define LORA_MISO` |
-| **SX1278 Ra-02 (LoRa)** | `MOSI` | `GPIO 38` | Configurable `#define LORA_MOSI` |
-| **SX1278 Ra-02 (LoRa)** | `NSS (CS)` | `GPIO 41` | Configurable `#define LORA_CS` |
-| **SX1278 Ra-02 (LoRa)** | `RST` | `GPIO 42` | Configurable `#define LORA_RST` |
-| **SX1278 Ra-02 (LoRa)** | `DIO0` | `GPIO 47` | Configurable `#define LORA_DIO0` |
+| **OV3660 Camera** *(built-in)* | `XCLK / SIOD / SIOC` | `15 / 4 / 5` | Built-in internal ribbon SCCB/clock pins (reserved) |
+| **OV3660 Camera** *(built-in)* | `VSYNC / HREF / PCLK` | `6 / 7 / 13` | Built-in frame sync & pixel clock (reserved) |
+| **OV3660 Camera** *(built-in)* | `Y9..Y2` | `16, 17, 18, 12, 10, 8, 9, 11` | Built-in 8-bit parallel data bus (`FRAMESIZE_VGA`, PSRAM, reserved) |
+| **SX1278 Ra-02 (LoRa)** | `SCK` | `GPIO 14` | Conflict-free `#define LORA_SCK`; avoids camera (`4-13, 15-18`), microSD (`38-40`), PSRAM (`33-37`), USB (`19-20`), strapping (`0/3/45/46`), relay (`2`) |
+| **SX1278 Ra-02 (LoRa)** | `MISO` | `GPIO 21` | Conflict-free `#define LORA_MISO` |
+| **SX1278 Ra-02 (LoRa)** | `MOSI` | `GPIO 47` | Conflict-free `#define LORA_MOSI` |
+| **SX1278 Ra-02 (LoRa)** | `NSS (CS)` | `GPIO 41` | Conflict-free `#define LORA_CS` |
+| **SX1278 Ra-02 (LoRa)** | `RST` | `GPIO 42` | Conflict-free `#define LORA_RST` |
+| **SX1278 Ra-02 (LoRa)** | `DIO0` | `GPIO 1` | Conflict-free `#define LORA_DIO0` |
 
 ### 2. Village Node — Standard ESP32 (`village_node.ino`)
 

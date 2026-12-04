@@ -8,13 +8,13 @@
 #include <SPI.h>
 #include <LoRa.h>
 
-// Exact LoRa SPI pins from fence_node.ino (verify against your carrier board)
-#define LORA_SCK   39
-#define LORA_MISO  40
-#define LORA_MOSI  38
+// Conflict-free LoRa SPI pins from fence_node.ino (avoids microSD 38-40 & camera 4-13, 15-18)
+#define LORA_SCK   14
+#define LORA_MISO  21
+#define LORA_MOSI  47
 #define LORA_CS    41
 #define LORA_RST   42
-#define LORA_DIO0  47
+#define LORA_DIO0  1
 
 #define LORA_FREQ_HZ       433E6
 #define LORA_SYNC_WORD     0xF3

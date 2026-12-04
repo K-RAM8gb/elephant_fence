@@ -7,7 +7,7 @@
 
 #include "esp_camera.h"
 
-// Exact OV3660 pinout from fence_node.ino
+// Built-in OV3660 pinout from fence_node.ino (internal camera ribbon)
 #define PWDN_GPIO_NUM  -1
 #define RESET_GPIO_NUM -1
 #define XCLK_GPIO_NUM  15
@@ -71,6 +71,18 @@ void setup() {
     Serial.printf("[FAIL] Camera init failed: 0x%x\n", err);
     while (true) delay(1000);
   }
+
+  sensor_t *s = esp_camera_sensor_get();
+  if (s != nullptr) {
+    Serial.printf("[CAM] Detected sensor PID: 0x%04X\n", (unsigned)s->id.PID);
+    if (s->id.PID == OV3660_PID) {
+      s->set_vflip(s, 1);
+      s->set_brightness(s, 1);
+      s->set_saturation(s, -1);
+      Serial.println("[CAM] OV3660 auto-calibration applied (vflip=1, brightness=1, saturation=-1).");
+    }
+  }
+
   Serial.println("[PASS] Camera initialized (VGA JPEG in PSRAM). Capturing 1 FPS...");
 }
 

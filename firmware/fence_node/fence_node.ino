@@ -19,15 +19,15 @@ const unsigned long LORA_HEARTBEAT_MS = 10000;  // Slow LoRa heartbeat while LIV
 const unsigned long FAILSAFE_OFF_MS   = 15000;  // Turn relay OFF if server unreachable for 15s
 
 // ---------- 433 MHz LoRa SX1278 (Ra-02) SPI PINS ----------
-// IMPORTANT: Verify these 6 pins against your specific ESP32-S3-CAM carrier board header!
-// Avoid camera pins (4-18), OPI PSRAM pins (33-37), native USB (19-20),
-// relay pin (2), and strapping pins (0, 3, 45, 46).
-#define LORA_SCK   39
-#define LORA_MISO  40
-#define LORA_MOSI  38
+// Conflict-free GPIOs on ESP32-S3-CAM N16R8:
+// Avoids internal OV3660 camera pins (4-13, 15-18), onboard microSD pins (38-40),
+// OPI PSRAM pins (33-37), native USB (19-20), relay pin (2), and strapping pins (0, 3, 45, 46).
+#define LORA_SCK   14
+#define LORA_MISO  21
+#define LORA_MOSI  47
 #define LORA_CS    41
 #define LORA_RST   42
-#define LORA_DIO0  47
+#define LORA_DIO0  1
 
 // Match these RF parameters identically on village_node.ino
 #define LORA_FREQ_HZ       433E6
@@ -36,7 +36,7 @@ const unsigned long FAILSAFE_OFF_MS   = 15000;  // Turn relay OFF if server unre
 #define LORA_BANDWIDTH_HZ  125E3
 #define LORA_TX_POWER_DBM  10    // Safe for tabletop demo; raise to 17-20 for field deployment
 
-// ---------- VERIFIED OV3660 CAMERA PINS (ESP32-S3-CAM) ----------
+// ---------- BUILT-IN OV3660 CAMERA PINS (ESP32-S3-CAM, internal ribbon) ----------
 #define PWDN_GPIO_NUM  -1
 #define RESET_GPIO_NUM -1
 #define XCLK_GPIO_NUM  15
@@ -154,6 +154,18 @@ bool initCamera() {
     Serial.printf("[ERROR] Camera init failed: 0x%x\n", err);
     return false;
   }
+
+  sensor_t *s = esp_camera_sensor_get();
+  if (s != nullptr) {
+    Serial.printf("[CAM] Detected sensor PID: 0x%04X\n", (unsigned)s->id.PID);
+    if (s->id.PID == OV3660_PID) {
+      s->set_vflip(s, 1);
+      s->set_brightness(s, 1);
+      s->set_saturation(s, -1);
+      Serial.println("[CAM] OV3660 auto-calibration applied (vflip=1, brightness=1, saturation=-1).");
+    }
+  }
+
   Serial.println("[CAM] OV3660 VGA JPEG camera ready.");
   return true;
 }
