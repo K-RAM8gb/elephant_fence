@@ -4,6 +4,14 @@ An intelligent perimeter deterrence and early-warning system designed to mitigat
 
 ---
 
+## Module Documentation
+
+- **[AI Vision & Decision Engine (`ai/README.md`)](ai/README.md)** — YOLO26n OpenVINO/PyTorch detection, non-target filtering, 3-state `FenceStateMachine`, and threshold tuning.
+- **[Always-On Edge Server (`server/README.md`)](server/README.md)** — HTTP/1.1 `POST /frame` API contract, adaptive FPS throttling, live hotkeys, event-only video recording, and mock client testing.
+- **[Microcontroller Firmware & Wiring (`firmware/README.md`)](firmware/README.md)** — Complete Fence & Village ESP32 pinout tables, reserved ESP32-S3 N16R8 pins, 3.3V/antenna safety warnings, flashing settings, and `01` → `04` hardware bring-up checklist.
+
+---
+
 ## Project Structure
 
 ```text
