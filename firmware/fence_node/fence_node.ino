@@ -1,7 +1,6 @@
 #include <WiFi.h>
+#include <WiFiUdp.h>
 #include <HTTPClient.h>
-#include <SPI.h>
-#include <LoRa.h>
 #include "esp_camera.h"
 #include "passwords.h"
 
@@ -10,31 +9,24 @@ const char* WIFI_SSID  = WIFI_Name;
 const char* WIFI_PASS  = WIFI_PASSWORD;
 const char* SERVER_URL = API_ENDPOINT;  // e.g. "http://192.168.1.16:5000/frame"
 
+// Direct Fence-to-Village Wi-Fi UDP target (override in passwords.h if needed)
+#ifndef VILLAGE_IP
+#define VILLAGE_IP "255.255.255.255"  // Local Wi-Fi broadcast, or Village ESP32's IP
+#endif
+#ifndef VILLAGE_PORT
+#define VILLAGE_PORT 4210
+#endif
+
+const char*    VILLAGE_HOST     = VILLAGE_IP;
+const uint16_t VILLAGE_UDP_PORT = VILLAGE_PORT;
+
 #define FENCE_NODE_ID    "FENCE01"
 #define RELAY_PIN        2
 // Most 1-channel relay modules turn ON when IN is LOW. If yours is inverted, set to false.
 #define RELAY_ACTIVE_LOW true
 
-const unsigned long LORA_HEARTBEAT_MS = 10000;  // Slow LoRa heartbeat while LIVE
-const unsigned long FAILSAFE_OFF_MS   = 15000;  // Turn relay OFF if server unreachable for 15s
-
-// ---------- 433 MHz LoRa SX1278 (Ra-02) SPI PINS ----------
-// Conflict-free GPIOs on ESP32-S3-CAM N16R8:
-// Avoids internal OV3660 camera pins (4-13, 15-18), onboard microSD pins (38-40),
-// OPI PSRAM pins (33-37), native USB (19-20), relay pin (2), and strapping pins (0, 3, 45, 46).
-#define LORA_SCK   14
-#define LORA_MISO  21
-#define LORA_MOSI  47
-#define LORA_CS    41
-#define LORA_RST   42
-#define LORA_DIO0  1
-
-// Match these RF parameters identically on village_node.ino
-#define LORA_FREQ_HZ       433E6
-#define LORA_SYNC_WORD     0xF3
-#define LORA_SPREAD_FACTOR 7
-#define LORA_BANDWIDTH_HZ  125E3
-#define LORA_TX_POWER_DBM  10    // Safe for tabletop demo; raise to 17-20 for field deployment
+const unsigned long ALERT_HEARTBEAT_MS = 10000;  // Slow Wi-Fi alert heartbeat while LIVE
+const unsigned long FAILSAFE_OFF_MS    = 15000;  // Turn relay OFF if server unreachable for 15s
 
 // ---------- BUILT-IN OV3660 CAMERA PINS (ESP32-S3-CAM, internal ribbon) ----------
 #define PWDN_GPIO_NUM  -1
@@ -56,12 +48,13 @@ const unsigned long FAILSAFE_OFF_MS   = 15000;  // Turn relay OFF if server unre
 
 WiFiClient client;
 HTTPClient http;
+WiFiUDP villageUdp;
 
 bool relayState = false;
-bool loraReady = false;
+bool pendingWatchdogClear = false;
 int lastAlertSeq = 0;
 unsigned long lastServerOkMs = 0;
-unsigned long lastLoRaHeartbeatMs = 0;
+unsigned long lastAlertHeartbeatMs = 0;
 
 void setRelay(bool on) {
   if (on == relayState) return;
@@ -95,30 +88,26 @@ int parseAlertSeqFromJson(const String& reply, int fallback) {
   return val;
 }
 
-void sendLoRaPacket(const String& payload) {
-  if (!loraReady) return;
-  LoRa.beginPacket();
-  LoRa.print(payload);
-  LoRa.endPacket();
-  Serial.printf("[LORA TX] %s\n", payload.c_str());
-}
+void sendVillageAlert(const String& payload) {
+  if (WiFi.status() != WL_CONNECTED) return;
 
-bool initLoRa() {
-  SPI.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_CS);
-  LoRa.setPins(LORA_CS, LORA_RST, LORA_DIO0);
-
-  if (!LoRa.begin(LORA_FREQ_HZ)) {
-    Serial.println("[ERROR] SX1278 LoRa init failed! Check SPI pins, 3.3V power, and antenna.");
-    return false;
+  IPAddress targetIp;
+  bool started = targetIp.fromString(VILLAGE_HOST)
+                     ? villageUdp.beginPacket(targetIp, VILLAGE_UDP_PORT)
+                     : villageUdp.beginPacket(VILLAGE_HOST, VILLAGE_UDP_PORT);
+  if (!started) {
+    Serial.printf("[WIFI ALERT] udp.beginPacket() failed for %s:%u\n",
+                  VILLAGE_HOST, VILLAGE_UDP_PORT);
+    return;
   }
-
-  LoRa.setSyncWord(LORA_SYNC_WORD);
-  LoRa.setSpreadingFactor(LORA_SPREAD_FACTOR);
-  LoRa.setSignalBandwidth(LORA_BANDWIDTH_HZ);
-  LoRa.setTxPower(LORA_TX_POWER_DBM);
-
-  Serial.println("[LORA] SX1278 initialized at 433 MHz (SF7, BW 125kHz, SyncWord 0xF3).");
-  return true;
+  villageUdp.print(payload);
+  if (villageUdp.endPacket() == 1) {
+    Serial.printf("[WIFI ALERT TX -> %s:%u] %s\n",
+                  VILLAGE_HOST, VILLAGE_UDP_PORT, payload.c_str());
+  } else {
+    Serial.printf("[WIFI ALERT] udp.endPacket() failed for %s:%u\n",
+                  VILLAGE_HOST, VILLAGE_UDP_PORT);
+  }
 }
 
 bool initCamera() {
@@ -145,9 +134,9 @@ bool initCamera() {
   config.pixel_format = PIXFORMAT_JPEG;
   config.frame_size = FRAMESIZE_VGA;     // 640x480
   config.jpeg_quality = 14;
-  config.fb_count = 2;
+  config.fb_count = 1;
   config.fb_location = CAMERA_FB_IN_PSRAM;
-  config.grab_mode = CAMERA_GRAB_LATEST;
+  config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
 
   esp_err_t err = esp_camera_init(&config);
   if (err != ESP_OK) {
@@ -181,6 +170,7 @@ void connectWiFi() {
   }
   Serial.printf("\n[WIFI] Connected! IP: %s | RSSI: %d dBm\n",
                 WiFi.localIP().toString().c_str(), WiFi.RSSI());
+  villageUdp.begin(0);
 }
 
 // Sends one JPEG frame over HTTP/1.1 keep-alive; parses "fence" and "alert_seq".
@@ -190,13 +180,26 @@ bool sendFrame(camera_fb_t* fb, bool& fenceOn, int& alertSeq) {
     Serial.println("[HTTP] http.begin() failed");
     return false;
   }
-  http.setTimeout(3000);
+  http.setTimeout(5000);
   http.addHeader("Content-Type", "image/jpeg");
   http.addHeader("Connection", "keep-alive");
 
+  static int traceCount = 0;
+  bool trace = (traceCount < 3);
+  if (trace) Serial.printf("[TRACE] Posting %u bytes to %s\n", (unsigned)fb->len, SERVER_URL);
+
   int code = http.POST(fb->buf, fb->len);
+  if (trace) {
+    Serial.printf("[TRACE] http.POST() returned %d\n", code);
+    traceCount++;
+  }
   bool ok = false;
   if (code == 200) {
+    static bool firstFrameLogged = false;
+    if (!firstFrameLogged) {
+      Serial.println("[HTTP] First frame sent (HTTP 200)!");
+      firstFrameLogged = true;
+    }
     String reply = http.getString();  // {"fence":true|false,"state":"...","alert_seq":N}
     fenceOn = parseFenceFromJson(reply);
     alertSeq = parseAlertSeqFromJson(reply, alertSeq);
@@ -208,6 +211,17 @@ bool sendFrame(camera_fb_t* fb, bool& fenceOn, int& alertSeq) {
   return ok;
 }
 
+void diagGrabFrame(const char* stage) {
+  Serial.printf("[DIAG] %s: calling esp_camera_fb_get()...\n", stage);
+  camera_fb_t* fb = esp_camera_fb_get();
+  if (fb) {
+    Serial.printf("[DIAG] %s: OK (%u bytes)\n", stage, (unsigned)fb->len);
+    esp_camera_fb_return(fb);
+  } else {
+    Serial.printf("[DIAG] %s: FAILED (null fb)\n", stage);
+  }
+}
+
 void setup() {
   // Initialize relay OFF first so GPIO 2 never glitches at boot
   pinMode(RELAY_PIN, OUTPUT);
@@ -215,14 +229,24 @@ void setup() {
 
   Serial.begin(115200);
   delay(500);
-  Serial.println("\n=== FENCE NODE (Always-On Vision + 433 MHz LoRa TX) ===");
+  Serial.println("\n=== FENCE NODE (Always-On Vision + Wi-Fi Alert TX) ===");
+
+  if (!psramFound()) {
+    Serial.println("[ERROR] PSRAM NOT detected! Check Tools -> PSRAM (OPI PSRAM / QSPI PSRAM).");
+  } else {
+    Serial.printf("[MEM] PSRAM: %u/%u bytes free | Heap: %u bytes free\n",
+                  (unsigned)ESP.getFreePsram(), (unsigned)ESP.getPsramSize(),
+                  (unsigned)ESP.getFreeHeap());
+  }
 
   if (!initCamera()) {
     while (true) delay(1000);
   }
+  diagGrabFrame("1. Pre-WiFi");
 
-  loraReady = initLoRa();
   connectWiFi();
+  diagGrabFrame("2. Post-WiFi");
+
   lastServerOkMs = millis();
   Serial.println("[READY] Always-on streaming started.");
 }
@@ -234,20 +258,30 @@ void loop() {
   if (WiFi.status() != WL_CONNECTED) {
     if (relayState) {
       setRelay(false);
-      sendLoRaPacket(String("CLEAR|") + FENCE_NODE_ID + "|WATCHDOG");
-      Serial.println("[WATCHDOG] Wi-Fi lost while relay ON -> Relay OFF + LoRa CLEAR");
+      pendingWatchdogClear = true;
+      Serial.println("[WATCHDOG] Wi-Fi lost while relay ON -> Relay OFF");
     }
     http.end();
     connectWiFi();
+    if (pendingWatchdogClear) {
+      sendVillageAlert(String("CLEAR|") + FENCE_NODE_ID + "|WATCHDOG");
+      pendingWatchdogClear = false;
+    }
     lastServerOkMs = millis();
     return;
   }
 
+  static int loopTrace = 0;
+  if (loopTrace < 3) Serial.println("[TRACE] Calling esp_camera_fb_get()...");
   camera_fb_t* fb = esp_camera_fb_get();
   if (!fb) {
     Serial.println("[CAM] Frame capture failed");
     delay(50);
     return;
+  }
+  if (loopTrace < 3) {
+    Serial.printf("[TRACE] Got frame: %u bytes\n", (unsigned)fb->len);
+    loopTrace++;
   }
 
   bool fenceOn = relayState;
@@ -263,28 +297,28 @@ void loop() {
     lastAlertSeq = serverSeq;
 
     if (fenceOn && !prevRelay) {
-      // Edge-triggered ON: repeat 2x spaced 150 ms for reliable village delivery
+      // Edge-triggered ON: repeat 2x spaced 150 ms for reliable village UDP delivery
       String msg = String("ALERT|") + FENCE_NODE_ID + "|" + String(serverSeq);
-      sendLoRaPacket(msg);
+      sendVillageAlert(msg);
       delay(150);
-      sendLoRaPacket(msg);
-      lastLoRaHeartbeatMs = millis();
+      sendVillageAlert(msg);
+      lastAlertHeartbeatMs = millis();
     } else if (!fenceOn && prevRelay) {
       // Edge-triggered OFF
       String msg = String("CLEAR|") + FENCE_NODE_ID + "|" + String(serverSeq);
-      sendLoRaPacket(msg);
-    } else if (fenceOn && (now - lastLoRaHeartbeatMs) >= LORA_HEARTBEAT_MS) {
+      sendVillageAlert(msg);
+    } else if (fenceOn && (now - lastAlertHeartbeatMs) >= ALERT_HEARTBEAT_MS) {
       // Slow heartbeat while LIVE
       String msg = String("ALERT|") + FENCE_NODE_ID + "|" + String(serverSeq);
-      sendLoRaPacket(msg);
-      lastLoRaHeartbeatMs = now;
+      sendVillageAlert(msg);
+      lastAlertHeartbeatMs = now;
     }
   } else {
     // 15-second hardware fail-safe watchdog
     if (relayState && (now - lastServerOkMs) >= FAILSAFE_OFF_MS) {
       setRelay(false);
-      sendLoRaPacket(String("CLEAR|") + FENCE_NODE_ID + "|WATCHDOG");
-      Serial.println("[WATCHDOG] No HTTP 200 for 15s -> Relay OFF + LoRa CLEAR");
+      sendVillageAlert(String("CLEAR|") + FENCE_NODE_ID + "|WATCHDOG");
+      Serial.println("[WATCHDOG] No HTTP 200 for 15s -> Relay OFF + Wi-Fi CLEAR");
     }
     delay(100);
   }

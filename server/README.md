@@ -1,6 +1,6 @@
 # Always-On Edge Server (`server/`)
 
-The central Flask + OpenCV processing service running on the laptop. It receives continuous VGA JPEG frames from the Fence ESP32-S3-CAM, runs adaptive-FPS YOLO26n inference via `ai/`, renders a live monitoring dashboard, records event-only video clips, and returns real-time relay/LoRa control decisions.
+The central Flask + OpenCV processing service running on the laptop. It receives continuous VGA JPEG frames from the Fence ESP32-S3-CAM, runs adaptive-FPS YOLO26n inference via `ai/`, renders a live monitoring dashboard, records event-only video clips, and returns real-time relay/alert control decisions.
 
 ---
 
@@ -31,7 +31,7 @@ The central Flask + OpenCV processing service running on the laptop. It receives
   ```
   - `fence` (`bool`): `true` when the Fence ESP32-S3 should energize the relay (`LIVE` or `COOLDOWN`), `false` when safe (`MONITORING`).
   - `state` (`str`): Current FSM state (`"MONITORING"`, `"LIVE"`, or `"COOLDOWN"`).
-  - `alert_seq` (`int`): Monotonically incrementing counter that steps whenever `fence` transitions `false -> true` or `true -> false` (used by `fence_node.ino` to trigger edge LoRa broadcasts).
+  - `alert_seq` (`int`): Monotonically incrementing counter that steps whenever `fence` transitions `false -> true` or `true -> false` (used by `fence_node.ino` to trigger edge Wi-Fi UDP broadcasts to the Village ESP32).
 - **Invalid Image (`400 Bad Request`):** Returned if `cv2.imdecode` fails, with the current `{"fence": bool, "state": str, "alert_seq": int}` payload.
 
 ### `GET /health`

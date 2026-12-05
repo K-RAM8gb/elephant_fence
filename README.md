@@ -1,6 +1,6 @@
-# Smart Elephant Fence (Always-On Vision + 433 MHz LoRa Village Alert)
+# Smart Elephant Fence (Always-On Vision + Wi-Fi Village Alert)
 
-An intelligent perimeter deterrence and early-warning system designed to mitigate human-elephant conflicts. An **ESP32-S3-CAM** continuously streams VGA frames over HTTP/1.1 keep-alive to a laptop edge server running offline **YOLO26n** (OpenVINO-accelerated with adaptive FPS throttling). When an elephant is confirmed, the fence node energizes the local deterrent relay and broadcasts a **433 MHz LoRa (SX1278 Ra-02)** alert to a remote **Village ESP32** receiver.
+An intelligent perimeter deterrence and early-warning system designed to mitigate human-elephant conflicts. An **ESP32-S3-CAM** continuously streams VGA frames over HTTP/1.1 keep-alive to a laptop edge server running offline **YOLO26n** (OpenVINO-accelerated with adaptive FPS throttling). When an elephant is confirmed, the fence node energizes the local deterrent relay and transmits a direct **Wi-Fi UDP** alert to a remote **Village ESP32** receiver.
 
 ---
 
@@ -8,7 +8,7 @@ An intelligent perimeter deterrence and early-warning system designed to mitigat
 
 - **[AI Vision & Decision Engine (`ai/README.md`)](ai/README.md)** — YOLO26n OpenVINO/PyTorch detection, non-target filtering, 3-state `FenceStateMachine`, and threshold tuning.
 - **[Always-On Edge Server (`server/README.md`)](server/README.md)** — HTTP/1.1 `POST /frame` API contract, adaptive FPS throttling, live hotkeys, event-only video recording, and mock client testing.
-- **[Microcontroller Firmware & Wiring (`firmware/README.md`)](firmware/README.md)** — Complete Fence & Village ESP32 pinout tables, reserved ESP32-S3 N16R8 pins, 3.3V/antenna safety warnings, flashing settings, and `01` → `04` hardware bring-up checklist.
+- **[Microcontroller Firmware & Wiring (`firmware/README.md`)](firmware/README.md)** — Complete Fence & Village ESP32 pinout tables, reserved ESP32-S3 N16R8 pins, Wi-Fi UDP alert protocol, flashing settings, and `01` → `02` hardware bring-up checklist.
 
 ---
 
@@ -27,15 +27,13 @@ elephant_fence/
 │   └── server.py                 # Always-on Flask edge server + event-only recorder
 ├── firmware/
 │   ├── fence_node/
-│   │   ├── fence_node.ino        # ESP32-S3-CAM + Relay (GPIO 2) + SX1278 LoRa TX
-│   │   └── passwords.h.example   # Copy to passwords.h with Wi-Fi & server URL
+│   │   ├── fence_node.ino        # ESP32-S3-CAM + Relay (GPIO 2) + Wi-Fi UDP Alert TX
+│   │   └── passwords.h.example   # Copy to passwords.h with Wi-Fi, server URL & Village IP
 │   ├── village_node/
-│   │   └── village_node.ino      # ESP32 + SX1278 LoRa RX + LED/Buzzer/Mute
+│   │   └── village_node.ino      # Reference ESP32 Wi-Fi UDP RX + LED/Buzzer/Mute
 │   └── hardware_tests/
 │       ├── 01_test_relay/01_test_relay.ino
-│       ├── 02_test_camera/02_test_camera.ino
-│       ├── 03_test_lora_tx/03_test_lora_tx.ino
-│       └── 04_test_lora_rx/04_test_lora_rx.ino
+│       └── 02_test_camera/02_test_camera.ino
 ├── tests/
 │   ├── test_ai_webcam.py         # Offline webcam/video harness (3-state FSM)
 │   ├── test_fsm.py               # Unit tests for FSM, OpenVINO & server JSON contract
@@ -64,9 +62,9 @@ elephant_fence/
   ▼
 [Fence ESP32-S3-CAM]
   ├── Local 5V Relay (GPIO 2, active-LOW) + 15s HTTP/Wi-Fi Watchdog
-  └── 433 MHz LoRa SX1278 TX (edge-triggered ALERT/CLEAR + 10s heartbeat while LIVE)
+  └── Direct Wi-Fi UDP TX (edge-triggered ALERT/CLEAR + 10s heartbeat while LIVE)
         │
-        │  433 MHz RF (SF7, BW 125 kHz, SyncWord 0xF3)
+        │  Wi-Fi UDP (Port 4210: ALERT|FENCE01|<seq> / CLEAR|FENCE01|<seq>)
         ▼
 [Village ESP32 Node]
   ├── Warning LED (GPIO 25) + Non-blocking 300ms Buzzer (GPIO 27)
@@ -83,10 +81,6 @@ elephant_fence/
 
 ## Hardware Pinout Tables
 
-> **Important LoRa Safety Notes:**
-> - **Never** power up or transmit on an SX1278 Ra-02 without a 433 MHz antenna (or 17.3 cm solid wire quarter-wave whip) connected.
-> - Power both SX1278 modules strictly from **3.3V** (never 5V).
-
 ### 1. Fence Node — ESP32-S3-CAM N16R8 (`fence_node.ino`)
 > **Built-in Camera & Flashing Note:**
 > - The **OV3660** camera is built into the ESP32-S3-CAM board (no external camera wiring required; GPIOs **`4–13`** and **`15–18`** are reserved internally).
@@ -99,32 +93,20 @@ elephant_fence/
 | **OV3660 Camera** *(built-in)* | `XCLK / SIOD / SIOC` | `15 / 4 / 5` | Built-in internal ribbon SCCB/clock pins (reserved) |
 | **OV3660 Camera** *(built-in)* | `VSYNC / HREF / PCLK` | `6 / 7 / 13` | Built-in frame sync & pixel clock (reserved) |
 | **OV3660 Camera** *(built-in)* | `Y9..Y2` | `16, 17, 18, 12, 10, 8, 9, 11` | Built-in 8-bit parallel data bus (`FRAMESIZE_VGA`, PSRAM, reserved) |
-| **SX1278 Ra-02 (LoRa)** | `SCK` | `GPIO 14` | Conflict-free `#define LORA_SCK`; avoids camera (`4-13, 15-18`), microSD (`38-40`), PSRAM (`33-37`), USB (`19-20`), strapping (`0/3/45/46`), relay (`2`) |
-| **SX1278 Ra-02 (LoRa)** | `MISO` | `GPIO 21` | Conflict-free `#define LORA_MISO` |
-| **SX1278 Ra-02 (LoRa)** | `MOSI` | `GPIO 47` | Conflict-free `#define LORA_MOSI` |
-| **SX1278 Ra-02 (LoRa)** | `NSS (CS)` | `GPIO 41` | Conflict-free `#define LORA_CS` |
-| **SX1278 Ra-02 (LoRa)** | `RST` | `GPIO 42` | Conflict-free `#define LORA_RST` |
-| **SX1278 Ra-02 (LoRa)** | `DIO0` | `GPIO 1` | Conflict-free `#define LORA_DIO0` |
 
 ### 2. Village Node — Standard ESP32 (`village_node.ino`)
 
 | Component | Pin / Signal | ESP32 GPIO | Notes |
 |---|---|---|---|
-| **SX1278 Ra-02 (LoRa)** | `SCK` | `GPIO 18` | Standard ESP32 VSPI SCK |
-| **SX1278 Ra-02 (LoRa)** | `MISO` | `GPIO 19` | Standard ESP32 VSPI MISO |
-| **SX1278 Ra-02 (LoRa)** | `MOSI` | `GPIO 23` | Standard ESP32 VSPI MOSI |
-| **SX1278 Ra-02 (LoRa)** | `NSS (CS)` | `GPIO 5` | Standard ESP32 VSPI CS |
-| **SX1278 Ra-02 (LoRa)** | `RST` | `GPIO 14` | LoRa reset |
-| **SX1278 Ra-02 (LoRa)** | `DIO0` | `GPIO 26` | Packet interrupt pin |
 | **Warning LED** | Anode (+ resistor) | `GPIO 25` | Active-HIGH during `ALERT` |
 | **Active Buzzer** | `+` | `GPIO 27` | Non-blocking 300ms ON / 300ms OFF alarm |
 | **Mute Button** | Switch to `GND` | `GPIO 32` | Optional `INPUT_PULLUP`; silences buzzer until `CLEAR` |
 
-*(Required Arduino libraries: `sandeepmistry/LoRa` and ESP32 Arduino Core with `esp_camera`.)*
+*(Required Arduino libraries: ESP32 Arduino Core with built-in `WiFi`, `WiFiUdp`, `HTTPClient`, and `esp_camera`.)*
 
 ---
 
-## Hardware Testing Order (`01` → `04`)
+## Hardware Testing Order (`01` → `02`)
 
 Verify each subsystem in isolation before flashing `fence_node.ino` and `village_node.ino`:
 
@@ -132,11 +114,9 @@ Verify each subsystem in isolation before flashing `fence_node.ino` and `village
    Flashes onto the Fence ESP32-S3 and toggles `GPIO 2` ON (3s) / OFF (3s) to confirm relay polarity (`RELAY_ACTIVE_LOW`).
 2. **`02_test_camera`** (`firmware/hardware_tests/02_test_camera/02_test_camera.ino`):
    Verifies OPI PSRAM detection and captures 1 VGA JPEG frame/sec, logging byte size, capture latency, and free PSRAM.
-3. **`03_test_lora_tx`** (`firmware/hardware_tests/03_test_lora_tx/03_test_lora_tx.ino`) + **`04_test_lora_rx`** (`firmware/hardware_tests/04_test_lora_rx/04_test_lora_rx.ino`):
-   Flash `03` to the Fence ESP32-S3 and `04` to the Village ESP32 (both with 433 MHz antennas attached and 3.3V power). Confirm `PING|FENCE01|<counter>` arrives with RSSI/SNR logs and LED/buzzer chirp.
-4. **Full Firmware Deployment**:
-   - Copy `firmware/fence_node/passwords.h.example` to `firmware/fence_node/passwords.h` and set `WIFI_Name`, `WIFI_PASSWORD`, and `API_ENDPOINT`.
-   - Flash `firmware/fence_node/fence_node.ino` to the Fence ESP32-S3-CAM and `firmware/village_node/village_node.ino` to the Village ESP32.
+3. **Full Firmware Deployment**:
+   - Copy `firmware/fence_node/passwords.h.example` to `firmware/fence_node/passwords.h` and set `WIFI_Name`, `WIFI_PASSWORD`, `API_ENDPOINT`, `VILLAGE_IP`, and `VILLAGE_PORT`.
+   - Flash `firmware/fence_node/fence_node.ino` to the Fence ESP32-S3-CAM (and flash `firmware/village_node/village_node.ino` or your teammate's Wi-Fi receiver firmware to the Village ESP32).
 
 ---
 

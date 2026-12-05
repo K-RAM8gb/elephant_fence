@@ -1,7 +1,7 @@
 /*
  * Hardware Test 01: 5V Relay Module (Fence ESP32-S3)
  *
- * Verifies GPIO 2 relay switching in isolation before connecting camera or LoRa.
+ * Verifies GPIO 2 relay switching in isolation before running the full fence firmware.
  * If your relay turns ON when it says OFF, flip RELAY_ACTIVE_LOW to false.
  */
 
