@@ -18,6 +18,8 @@ from ai.ai_engine import (
     FenceState,
     FenceStateMachine,
     FrameResult,
+    enhance_night_frame,
+    is_night_frame,
     resolve_model_path,
 )
 from server import server as server_mod
@@ -228,6 +230,30 @@ class TestModelAndServerContract(unittest.TestCase):
         self.assertIsInstance(payload["fence"], bool)
         self.assertIn(payload["state"], ("MONITORING", "LIVE", "COOLDOWN"))
         self.assertIsInstance(payload["alert_seq"], int)
+
+    def test_night_frame_detection_and_enhancement(self):
+        # 2D grayscale and dark BGR images are classified as night frames
+        gray_2d = np.full((120, 160), 90, dtype=np.uint8)
+        self.assertTrue(is_night_frame(gray_2d))
+
+        dark_bgr = np.full((120, 160, 3), 30, dtype=np.uint8)
+        self.assertTrue(is_night_frame(dark_bgr))
+
+        # Bright saturated daytime frame is not classified as night
+        day_bgr = np.zeros((120, 160, 3), dtype=np.uint8)
+        day_bgr[:, :] = (40, 200, 120)
+        self.assertFalse(is_night_frame(day_bgr))
+
+        # Enhancement lifts dark-frame brightness and preserves BGR shape
+        rng = np.random.default_rng(42)
+        noisy_dark = rng.integers(10, 50, size=(120, 160, 3), dtype=np.uint8)
+        enhanced = enhance_night_frame(noisy_dark)
+        self.assertEqual(enhanced.shape, noisy_dark.shape)
+        self.assertGreater(float(enhanced.mean()), float(noisy_dark.mean()))
+
+        # Detector handles 2D grayscale input safely without crashing
+        res = server_mod.detector.detect(gray_2d)
+        self.assertFalse(res.elephant_detected)
 
 
 if __name__ == "__main__":

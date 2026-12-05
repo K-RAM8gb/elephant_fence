@@ -81,8 +81,49 @@ def resolve_model_path(model_path: Optional[str] = None) -> Path:
     return DEFAULT_PT_MODEL_PATH
 
 
+def is_night_frame(frame: np.ndarray) -> bool:
+    """Return True for IR/monochrome/low-saturation or dark low-light frames."""
+    if frame.size == 0:
+        return False
+    if frame.ndim == 2 or (frame.ndim == 3 and frame.shape[2] == 1):
+        return True
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    mean_s = float(hsv[:, :, 1].mean())
+    mean_v = float(hsv[:, :, 2].mean())
+    return mean_s < 40.0 or mean_v < 75.0
+
+
+def enhance_night_frame(
+    frame: np.ndarray,
+    clahe: Optional[cv2.CLAHE] = None,
+) -> np.ndarray:
+    """Apply dark-frame gamma lift and LAB-channel CLAHE contrast enhancement."""
+    bgr = (
+        cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+        if frame.ndim == 2 or (frame.ndim == 3 and frame.shape[2] == 1)
+        else frame
+    )
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    l_chan, a_chan, b_chan = cv2.split(lab)
+
+    mean_l = float(l_chan.mean())
+    if mean_l < 85.0:
+        gamma = min(1.6, max(1.1, 95.0 / max(mean_l, 20.0)))
+        inv_gamma = 1.0 / gamma
+        lut = np.array(
+            [((i / 255.0) ** inv_gamma) * 255.0 for i in range(256)],
+            dtype=np.uint8,
+        )
+        l_chan = cv2.LUT(l_chan, lut)
+
+    if clahe is None:
+        clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+    l_chan = clahe.apply(l_chan)
+    return cv2.cvtColor(cv2.merge([l_chan, a_chan, b_chan]), cv2.COLOR_LAB2BGR)
+
+
 class ElephantDetector:
-    """Offline YOLO26n detector with target vs. non-target filtering."""
+    """Offline YOLO26n detector with target vs. non-target filtering and night enhancement."""
 
     def __init__(
         self,
@@ -91,6 +132,8 @@ class ElephantDetector:
         non_target_conf: float = 0.40,
         imgsz: int = 480,
         device: str = "cpu",
+        night_enhance: bool = True,
+        night_elephant_conf: Optional[float] = 0.35,
     ) -> None:
         resolved = resolve_model_path(model_path)
         self.model_path = str(resolved)
@@ -99,7 +142,14 @@ class ElephantDetector:
         self.non_target_conf = non_target_conf
         self.imgsz = imgsz
         self.device = device
-        self._min_conf = min(elephant_conf, non_target_conf)
+        self.night_enhance = night_enhance
+        self.night_elephant_conf = (
+            min(elephant_conf, night_elephant_conf)
+            if night_elephant_conf is not None
+            else elephant_conf
+        )
+        self._min_conf = min(elephant_conf, self.night_elephant_conf, non_target_conf)
+        self._clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
 
         # Warm up model once so initial frames have no cold-start lag
         dummy = np.zeros((imgsz, imgsz, 3), dtype=np.uint8)
@@ -112,18 +162,11 @@ class ElephantDetector:
             verbose=False,
         )
 
-    def detect(self, frame: np.ndarray) -> FrameResult:
-        t0 = time.perf_counter()
-        results = self.model.predict(
-            frame,
-            imgsz=self.imgsz,
-            conf=self._min_conf,
-            classes=WATCHED_CLASS_IDS,
-            device=self.device,
-            verbose=False,
-        )
-        inference_ms = (time.perf_counter() - t0) * 1000.0
-
+    def _parse_results(
+        self,
+        results,
+        elephant_threshold: float,
+    ) -> Tuple[List[Detection], List[str], float]:
         detections: List[Detection] = []
         non_targets_seen: List[str] = []
         max_elephant_conf = 0.0
@@ -136,7 +179,7 @@ class ElephantDetector:
 
             for (x1, y1, x2, y2), cls_id, conf in zip(xyxy_list, cls_list, conf_list):
                 is_target = cls_id == ELEPHANT_CLASS_ID
-                if is_target and conf >= self.elephant_conf:
+                if is_target and conf >= elephant_threshold:
                     max_elephant_conf = max(max_elephant_conf, float(conf))
                     detections.append(
                         Detection(
@@ -159,6 +202,50 @@ class ElephantDetector:
                             is_target=False,
                         )
                     )
+
+        return detections, non_targets_seen, max_elephant_conf
+
+    def detect(self, frame: np.ndarray) -> FrameResult:
+        t0 = time.perf_counter()
+        if frame.ndim == 2 or (frame.ndim == 3 and frame.shape[2] == 1):
+            frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+        night_mode = self.night_enhance and is_night_frame(frame)
+        elephant_threshold = (
+            self.night_elephant_conf if night_mode else self.elephant_conf
+        )
+
+        results = self.model.predict(
+            frame,
+            imgsz=self.imgsz,
+            conf=self._min_conf,
+            classes=WATCHED_CLASS_IDS,
+            device=self.device,
+            verbose=False,
+        )
+        detections, non_targets_seen, max_elephant_conf = self._parse_results(
+            results, elephant_threshold
+        )
+
+        # In night/IR frames where raw pass misses elephants, retry with CLAHE + gamma lift
+        if night_mode and max_elephant_conf == 0.0 and float(frame.std()) >= 3.0:
+            enhanced = enhance_night_frame(frame, clahe=self._clahe)
+            enh_results = self.model.predict(
+                enhanced,
+                imgsz=self.imgsz,
+                conf=self._min_conf,
+                classes=WATCHED_CLASS_IDS,
+                device=self.device,
+                verbose=False,
+            )
+            enh_dets, enh_non_targets, enh_max_conf = self._parse_results(
+                enh_results, elephant_threshold
+            )
+            if enh_max_conf > 0.0:
+                detections = enh_dets
+                non_targets_seen = enh_non_targets
+                max_elephant_conf = enh_max_conf
+
+        inference_ms = (time.perf_counter() - t0) * 1000.0
 
         return FrameResult(
             detections=detections,

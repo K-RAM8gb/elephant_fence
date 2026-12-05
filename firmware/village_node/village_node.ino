@@ -50,19 +50,46 @@ unsigned long lastBtnChangeMs = 0;
 WiFiUDP udp;
 char packetBuf[256];
 
-void applyOutputs() {
+void printLedStatus() {
+  Serial.printf("[LEDS] RED(GPIO %d): %s | GREEN(GPIO %d): %s | V_DROP(GPIO %d): %s | V_ZERO(GPIO %d): %s\n",
+                RED_LED_PIN,      sigElephant    ? "ON" : "OFF",
+                GREEN_LED_PIN,    sigFenceBroken ? "ON" : "OFF",
+                VOLTAGE_DROP_PIN, sigVoltageDrop ? "ON" : "OFF",
+                VOLTAGE_ZERO_PIN, sigVoltageZero ? "ON" : "OFF");
+}
+
+void applyOutputs(bool forceLog = false) {
+  static bool prevInitialized = false;
+  static bool prevElephant = false, prevFenceBroken = false, prevVoltageDrop = false, prevVoltageZero = false;
+
   digitalWrite(RED_LED_PIN,      sigElephant ? HIGH : LOW);
   digitalWrite(GREEN_LED_PIN,    sigFenceBroken ? HIGH : LOW);
   digitalWrite(VOLTAGE_DROP_PIN, sigVoltageDrop ? HIGH : LOW);
   digitalWrite(VOLTAGE_ZERO_PIN, sigVoltageZero ? HIGH : LOW);
   if (!sigElephant) { buzzerPinOn = false; digitalWrite(BUZZER_PIN, LOW); }
+
+  bool changed = !prevInitialized ||
+                 (sigElephant    != prevElephant) ||
+                 (sigFenceBroken != prevFenceBroken) ||
+                 (sigVoltageDrop != prevVoltageDrop) ||
+                 (sigVoltageZero != prevVoltageZero);
+
+  prevElephant    = sigElephant;
+  prevFenceBroken = sigFenceBroken;
+  prevVoltageDrop = sigVoltageDrop;
+  prevVoltageZero = sigVoltageZero;
+  prevInitialized = true;
+
+  if (forceLog || changed) {
+    printLedStatus();
+  }
 }
 
 void setElephant(bool on) {
   if (on && !sigElephant) { buzzerMuted = false; lastBuzzerToggleMs = millis(); buzzerPinOn = true; digitalWrite(BUZZER_PIN, HIGH); }
   sigElephant = on;
   if (on) rxElephant = millis();
-  applyOutputs();
+  applyOutputs(true);
 }
 
 void handlePacket(String packet, IPAddress from) {
@@ -76,15 +103,15 @@ void handlePacket(String packet, IPAddress from) {
 
   if (cmd == "ALERT" || cmd == "ELEPHANT")      setElephant(true);
   else if (cmd == "CLEAR")                      setElephant(false);
-  else if (cmd == "FENCE_BROKEN")  { sigFenceBroken = true;  rxFence = now; applyOutputs(); }
-  else if (cmd == "FENCE_OK")      { sigFenceBroken = false; applyOutputs(); }
-  else if (cmd == "VOLTAGE_DROP")  { sigVoltageDrop = true;  rxDrop = now;  applyOutputs(); }
-  else if (cmd == "VOLTAGE_OK")    { sigVoltageDrop = false; applyOutputs(); }
-  else if (cmd == "VOLTAGE_ZERO")  { sigVoltageZero = true;  rxZero = now;  applyOutputs(); }
-  else if (cmd == "VOLTAGE_RESTORED") { sigVoltageZero = false; applyOutputs(); }
+  else if (cmd == "FENCE_BROKEN")  { sigFenceBroken = true;  rxFence = now; applyOutputs(true); }
+  else if (cmd == "FENCE_OK")      { sigFenceBroken = false; applyOutputs(true); }
+  else if (cmd == "VOLTAGE_DROP")  { sigVoltageDrop = true;  rxDrop = now;  applyOutputs(true); }
+  else if (cmd == "VOLTAGE_OK")    { sigVoltageDrop = false; applyOutputs(true); }
+  else if (cmd == "VOLTAGE_ZERO")  { sigVoltageZero = true;  rxZero = now;  applyOutputs(true); }
+  else if (cmd == "VOLTAGE_RESTORED") { sigVoltageZero = false; applyOutputs(true); }
   else if (cmd == "CLEAR_ALL") {
     sigElephant = sigFenceBroken = sigVoltageDrop = sigVoltageZero = false;
-    applyOutputs();
+    applyOutputs(true);
   }
   else Serial.println("[RX] Unknown command");
 }
@@ -130,6 +157,7 @@ void setup() {
   connectWiFi();
   udp.begin(UDP_PORT);
   Serial.printf("Listening on UDP %u\n", UDP_PORT);
+  printLedStatus();
 }
 
 void loop() {
