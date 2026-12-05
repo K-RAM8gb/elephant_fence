@@ -25,6 +25,17 @@ const uint16_t VILLAGE_UDP_PORT = VILLAGE_PORT;
 // Most 1-channel relay modules turn ON when IN is LOW. If yours is inverted, set to false.
 #define RELAY_ACTIVE_LOW true
 
+// ---------- FENCE HEALTH SENSORS (extra signals to Village ESP32) ----------
+// Fence-broken: wire a continuity loop along the fence between GPIO 14 and GND.
+//   Intact = loop closed to GND (LOW). Broken wire = pulled HIGH by INPUT_PULLUP.
+#define FENCE_LOOP_PIN     14
+// Fence voltage: feed a divider (fence supply -> 0..3.3 V) into GPIO 1 (ADC1_CH0).
+#define VOLTAGE_ADC_PIN    1
+const int VOLTAGE_DROP_ADC = 2200;  // ADC (0-4095) below this  -> VOLTAGE_DROP   (calibrate!)
+const int VOLTAGE_ZERO_ADC = 200;   // ADC below this           -> VOLTAGE_ZERO   (calibrate!)
+const unsigned long HEALTH_CHECK_MS     = 200;
+const unsigned long HEALTH_HEARTBEAT_MS = 10000;  // Village watchdog is 60 s
+
 const unsigned long ALERT_HEARTBEAT_MS = 10000;  // Slow Wi-Fi alert heartbeat while LIVE
 const unsigned long FAILSAFE_OFF_MS    = 15000;  // Turn relay OFF if server unreachable for 15s
 
@@ -227,6 +238,10 @@ void setup() {
   pinMode(RELAY_PIN, OUTPUT);
   digitalWrite(RELAY_PIN, RELAY_ACTIVE_LOW ? HIGH : LOW);
 
+  pinMode(FENCE_LOOP_PIN, INPUT_PULLUP);
+  pinMode(VOLTAGE_ADC_PIN, INPUT);
+  analogReadResolution(12);
+
   Serial.begin(115200);
   delay(500);
   Serial.println("\n=== FENCE NODE (Always-On Vision + Wi-Fi Alert TX) ===");
@@ -251,6 +266,54 @@ void setup() {
   Serial.println("[READY] Always-on streaming started.");
 }
 
+// ---------- Fence health monitor: sends FENCE_BROKEN / VOLTAGE_DROP / VOLTAGE_ZERO ----------
+// Edge-triggered (sent 2x) + 10 s heartbeat while active; matching *_OK on recovery.
+struct HealthSignal {
+  const char* activeCmd;
+  const char* clearCmd;
+  bool active;
+  unsigned long lastTx;
+};
+HealthSignal hFence = {"FENCE_BROKEN", "FENCE_OK",         false, 0};
+HealthSignal hDrop  = {"VOLTAGE_DROP", "VOLTAGE_OK",       false, 0};
+HealthSignal hZero  = {"VOLTAGE_ZERO", "VOLTAGE_RESTORED", false, 0};
+unsigned long lastHealthCheckMs = 0;
+
+void updateHealthSignal(HealthSignal& h, bool nowActive, unsigned long now) {
+  String tail = String("|") + FENCE_NODE_ID + "|" + String(millis() / 1000);
+  if (nowActive && !h.active) {
+    h.active = true;
+    sendVillageAlert(String(h.activeCmd) + tail);
+    delay(150);
+    sendVillageAlert(String(h.activeCmd) + tail);
+    h.lastTx = now;
+  } else if (!nowActive && h.active) {
+    h.active = false;
+    sendVillageAlert(String(h.clearCmd) + tail);
+  } else if (nowActive && (now - h.lastTx) >= HEALTH_HEARTBEAT_MS) {
+    sendVillageAlert(String(h.activeCmd) + tail);
+    h.lastTx = now;
+  }
+}
+
+void checkFenceHealth(unsigned long now) {
+  if (now - lastHealthCheckMs < HEALTH_CHECK_MS) return;
+  lastHealthCheckMs = now;
+
+  bool broken = digitalRead(FENCE_LOOP_PIN) == HIGH;
+
+  // Average a few ADC samples; hysteresis avoids flapping around thresholds.
+  long sum = 0;
+  for (int i = 0; i < 8; i++) sum += analogRead(VOLTAGE_ADC_PIN);
+  int adc = sum / 8;
+  bool zero = hZero.active ? (adc < VOLTAGE_ZERO_ADC + 50) : (adc < VOLTAGE_ZERO_ADC);
+  bool drop = !zero && (hDrop.active ? (adc < VOLTAGE_DROP_ADC + 100) : (adc < VOLTAGE_DROP_ADC));
+
+  updateHealthSignal(hFence, broken, now);
+  updateHealthSignal(hDrop,  drop,   now);
+  updateHealthSignal(hZero,  zero,   now);
+}
+
 void loop() {
   unsigned long now = millis();
 
@@ -270,6 +333,8 @@ void loop() {
     lastServerOkMs = millis();
     return;
   }
+
+  checkFenceHealth(now);
 
   static int loopTrace = 0;
   if (loopTrace < 3) Serial.println("[TRACE] Calling esp_camera_fb_get()...");

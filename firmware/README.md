@@ -69,6 +69,8 @@ If you add extra peripherals to the ESP32-S3-CAM carrier board, **never** wire o
 | **`GPIO 19–20`** | Native USB (`USB_D-` / `USB_D+`) | Breaks native USB OTG interface |
 | **`GPIO 0, 3, 45, 46`** | Hardware strapping pins | May prevent booting or flashing if pulled wrong |
 | **`GPIO 2`** | Assigned to `RELAY_PIN` | Conflicts with relay control |
+| **`GPIO 1`** | Fence voltage sense (ADC, `VOLTAGE_ADC_PIN`) | Breaks voltage drop/zero detection |
+| **`GPIO 14`** | Fence-broken continuity loop to GND (`FENCE_LOOP_PIN`) | Breaks fence-broken detection |
 
 ---
 
@@ -137,3 +139,18 @@ Flash and verify each standalone test at **`115200` baud** in order before deplo
    - Flash [`firmware/fence_node/fence_node.ino`](fence_node/fence_node.ino) to the Fence ESP32-S3-CAM.
    - Flash [`firmware/village_node/village_node.ino`](village_node/village_node.ino) (or your teammate's Wi-Fi receiver firmware) to the Village ESP32.
    - Confirm `[READY] Always-on streaming started.` on the Fence Node, live frames appearing on the laptop dashboard, and `[READY] Listening on UDP port 4210 for Fence Wi-Fi alerts...` on the Village Node.
+
+---
+
+## Extra Village Signals (UDP, port 4210)
+
+`fence_node.ino` also sends fence-health signals; `esp32_receiver/esp32_receiver.ino` drives outputs:
+
+| Packet | Receiver output |
+|---|---|
+| `ALERT\|FENCE01\|n` / `CLEAR\|...` | Red LED 25 + buzzer 27 |
+| `FENCE_BROKEN` / `FENCE_OK` | Green LED 26 |
+| `VOLTAGE_DROP` / `VOLTAGE_OK` | GPIO 33 |
+| `VOLTAGE_ZERO` / `VOLTAGE_RESTORED` | GPIO 14 |
+
+Calibrate `VOLTAGE_DROP_ADC` / `VOLTAGE_ZERO_ADC` in `fence_node.ino` to your divider.
