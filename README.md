@@ -8,7 +8,7 @@ An intelligent perimeter deterrence and early-warning system designed to mitigat
 
 - **[AI Vision & Decision Engine (`ai/README.md`)](ai/README.md)** — YOLO26n OpenVINO/PyTorch detection, non-target filtering, 3-state `FenceStateMachine`, and threshold tuning.
 - **[Always-On Edge Server (`server/README.md`)](server/README.md)** — HTTP/1.1 `POST /frame` API contract, adaptive FPS throttling, live hotkeys, event-only video recording, and mock client testing.
-- **[Microcontroller Firmware & Wiring (`firmware/README.md`)](firmware/README.md)** — Complete Fence & Village ESP32 pinout tables, reserved ESP32-S3 N16R8 pins, Wi-Fi UDP alert protocol, flashing settings, and `01` → `02` hardware bring-up checklist.
+- **[Microcontroller Firmware & Wiring (`firmware/README.md`)](firmware/README.md)** — Complete Fence & Village ESP32 pinout tables, reserved ESP32-S3 N16R8 pins, Wi-Fi UDP alert & fence-status protocol, flashing settings, and `01` → `02` hardware bring-up checklist.
 
 ---
 
@@ -30,7 +30,7 @@ elephant_fence/
 │   │   ├── fence_node.ino        # ESP32-S3-CAM + Relay (GPIO 2) + Wi-Fi UDP Alert TX
 │   │   └── passwords.h.example   # Copy to passwords.h with Wi-Fi, server URL & Village IP
 │   ├── village_node/
-│   │   └── village_node.ino      # Reference ESP32 Wi-Fi UDP RX + LED/Buzzer/Mute
+│   │   └── village_node.ino      # ESP32 Wi-Fi UDP RX (Red/Green LED, Buzzer, Mute, Voltage pins)
 │   └── hardware_tests/
 │       ├── 01_test_relay/01_test_relay.ino
 │       └── 02_test_camera/02_test_camera.ino
@@ -67,9 +67,10 @@ elephant_fence/
         │  Wi-Fi UDP (Port 4210: ALERT|FENCE01|<seq> / CLEAR|FENCE01|<seq>)
         ▼
 [Village ESP32 Node]
-  ├── Warning LED (GPIO 25) + Non-blocking 300ms Buzzer (GPIO 27)
-  ├── Mute Button (GPIO 32, silences buzzer until CLEAR)
-  └── 60s Link-Timeout Auto-Clear Watchdog
+  ├── Red LED (GPIO 25) + Non-blocking 300ms Buzzer (GPIO 27) for ALERT/ELEPHANT
+  ├── Green LED (GPIO 26, FENCE_BROKEN), Voltage Drop (GPIO 33), Voltage Zero (GPIO 14)
+  ├── Mute Button (GPIO 32, silences buzzer until CLEAR / next ALERT)
+  └── 60s Per-Signal Auto-Clear Watchdog + Wi-Fi Drop Auto-Clear
 ```
 
 ### 3-State Finite State Machine (`FenceState`)
@@ -98,9 +99,12 @@ elephant_fence/
 
 | Component | Pin / Signal | ESP32 GPIO | Notes |
 |---|---|---|---|
-| **Warning LED** | Anode (+ resistor) | `GPIO 25` | Active-HIGH during `ALERT` |
-| **Active Buzzer** | `+` | `GPIO 27` | Non-blocking 300ms ON / 300ms OFF alarm |
-| **Mute Button** | Switch to `GND` | `GPIO 32` | Optional `INPUT_PULLUP`; silences buzzer until `CLEAR` |
+| **Red LED (Elephant Alert)** | Anode (+ resistor) | `GPIO 25` | `RED_LED_PIN`; active-HIGH during `ALERT` / `ELEPHANT` |
+| **Green LED (Fence Broken)** | Anode (+ resistor) | `GPIO 26` | `GREEN_LED_PIN`; active-HIGH during `FENCE_BROKEN` |
+| **Active Buzzer** | `+` | `GPIO 27` | `BUZZER_PIN`; non-blocking 300ms toggle during `ALERT` / `ELEPHANT` |
+| **Mute Button** | Switch to `GND` | `GPIO 32` | `MUTE_BTN_PIN` (`INPUT_PULLUP`, 50ms debounce); silences buzzer until `CLEAR` / next `ALERT` |
+| **Voltage Drop Output** | Signal / LED | `GPIO 33` | `VOLTAGE_DROP_PIN`; active-HIGH during `VOLTAGE_DROP` |
+| **Voltage Zero Output** | Signal / LED | `GPIO 14` | `VOLTAGE_ZERO_PIN`; active-HIGH during `VOLTAGE_ZERO` |
 
 *(Required Arduino libraries: ESP32 Arduino Core with built-in `WiFi`, `WiFiUdp`, `HTTPClient`, and `esp_camera`.)*
 
@@ -116,7 +120,8 @@ Verify each subsystem in isolation before flashing `fence_node.ino` and `village
    Verifies OPI PSRAM detection and captures 1 VGA JPEG frame/sec, logging byte size, capture latency, and free PSRAM.
 3. **Full Firmware Deployment**:
    - Copy `firmware/fence_node/passwords.h.example` to `firmware/fence_node/passwords.h` and set `WIFI_Name`, `WIFI_PASSWORD`, `API_ENDPOINT`, `VILLAGE_IP`, and `VILLAGE_PORT`.
-   - Flash `firmware/fence_node/fence_node.ino` to the Fence ESP32-S3-CAM (and flash `firmware/village_node/village_node.ino` or your teammate's Wi-Fi receiver firmware to the Village ESP32).
+   - Also place a `passwords.h` (defining `WIFI_Name` and `WIFI_PASSWORD`) in `firmware/village_node/` because `village_node.ino` includes `"passwords.h"`.
+   - Flash `firmware/fence_node/fence_node.ino` to the Fence ESP32-S3-CAM, and flash `firmware/village_node/village_node.ino` to the Village ESP32.
 
 ---
 

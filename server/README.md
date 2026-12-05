@@ -89,5 +89,5 @@ python -m unittest tests/test_video_recorder.py -v
 ```
 
 ### 4. Recordings & Long-Run Behavior
-- **Event Clips Location:** Saved under `recordings/YYYYMMDD_HHMMSS.mp4` at `10` FPS (`50` frames per `5.0` s clip). Empty `MONITORING` footage is **not** written to disk; only `LIVE`/`COOLDOWN` events (plus the preceding 2 s buffer) are recorded.
+- **Event Clips Location:** Saved under `recordings/YYYYMMDD_HHMMSS.mp4` at `10` FPS (`50` frames per `5.0` s clip). Empty `MONITORING` footage is **not** written to disk; in AI Auto-Mode only `LIVE`/`COOLDOWN` events (plus the preceding 2 s `pre_event_buffer`) are recorded, and in Manual Mode (`[B]`) frames are recorded while `fence = true` (webcam simulation frames are never recorded).
 - **Thermal Stability:** In `MONITORING` with 0 recent hits, inference runs at most once every `0.28` s (~3.5 FPS) while the UI stays responsive via `cv2.waitKey(1)`.

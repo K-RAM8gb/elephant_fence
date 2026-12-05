@@ -10,7 +10,7 @@ Embedded Arduino firmware for the two-node **Smart Elephant Fence** hardware arc
 |---|---|---|
 | [`fence_node/fence_node.ino`](fence_node/fence_node.ino) | **ESP32-S3-CAM (N16R8)** | Continuously captures VGA JPEG frames (`OV3660`) and posts them over HTTP/1.1 keep-alive to `server/server.py`. Drives the local **5V Relay (`GPIO 2`)**, sends edge-triggered **Wi-Fi UDP** alerts (`ALERT|FENCE01|<seq>` / `CLEAR|FENCE01|<seq>` + 10 s heartbeat while `LIVE`) directly to the Village ESP32 on port `4210`, and enforces a **15 s fail-safe watchdog** (`CLEAR|FENCE01|WATCHDOG`) if Wi-Fi drops or HTTP 200 replies stop. |
 | [`fence_node/passwords.h.example`](fence_node/passwords.h.example) | — | Template defining `WIFI_Name`, `WIFI_PASSWORD`, `API_ENDPOINT`, `VILLAGE_IP`, and `VILLAGE_PORT`. Copy to `passwords.h` (gitignored) before flashing `fence_node.ino`. |
-| [`village_node/village_node.ino`](village_node/village_node.ino) | **Standard ESP32** | Reference Wi-Fi UDP receiver (for teammate development) listening on port `4210` for `ALERT` / `CLEAR` packets. Activates Warning LED (`GPIO 25`), pulses active buzzer in a non-blocking 300 ms pattern (`GPIO 27`), supports local buzzer mute (`GPIO 32`), and auto-clears after 60 s (`AUTO_CLEAR_TIMEOUT_MS = 60000`) if link/heartbeat is lost. |
+| [`village_node/village_node.ino`](village_node/village_node.ino) | **Standard ESP32** | Wi-Fi UDP receiver listening on port `4210` for `<CMD>\|<node>\|<seq>` packets. Drives the Red Elephant-Alert LED (`GPIO 25`), non-blocking 300 ms pulsing buzzer (`GPIO 27`) with debounced mute (`GPIO 32`), Green Fence-Broken LED (`GPIO 26`), Voltage-Drop output (`GPIO 33`), and Voltage-Zero output (`GPIO 14`), with an independent 60 s per-signal auto-clear watchdog (`AUTO_CLEAR_TIMEOUT_MS = 60000`) and Wi-Fi loss clear. Requires `passwords.h` (`WIFI_Name`, `WIFI_PASSWORD`). |
 | [`hardware_tests/`](hardware_tests/) | Fence ESP32-S3 | Two isolated test sketches (`01_test_relay` and `02_test_camera`) to verify relay and camera hardware before integrating. |
 
 ---
@@ -20,12 +20,23 @@ Embedded Arduino firmware for the two-node **Smart Elephant Fence** hardware arc
 > **Hardware Power Note:**
 > - **5V Relay & Deterrent Load Power:** Power the 5V relay coil and mini-fence LED strip from a stable **5V** rail that shares a common **`GND`** with the ESP32-S3-CAM.
 
-### Direct Fence-to-Village Wi-Fi UDP Protocol (For Teammate Integration)
-- **Transport:** UDP over the shared 2.4 GHz Wi-Fi network (`VILLAGE_IP` defaults to `"255.255.255.255"` broadcast, or set directly to the Village ESP32's IP in `passwords.h`; `VILLAGE_PORT = 4210`).
+### Direct Fence-to-Village Wi-Fi UDP Protocol
+- **Transport:** UDP over the shared 2.4 GHz Wi-Fi network (`VILLAGE_IP` defaults to `"255.255.255.255"` broadcast, or set directly to the Village ESP32's IP in `passwords.h`; `VILLAGE_PORT = 4210`, Village `UDP_PORT = 4210`).
 - **Payloads sent by `fence_node.ino`:**
-  - `ALERT|FENCE01|<seq>` — sent twice (150 ms apart) when `fence` turns ON, plus every `10000` ms while `LIVE`/`COOLDOWN`.
+  - `ALERT|FENCE01|<seq>` — sent twice (150 ms apart) when `fence` turns ON, plus every `10000` ms while `fenceOn` (`LIVE`/`COOLDOWN`).
   - `CLEAR|FENCE01|<seq>` — sent when `fence` returns to OFF.
-  - `CLEAR|FENCE01|WATCHDOG` — sent if the server becomes unreachable for 15 s (or upon Wi-Fi reconnection after a drop).
+  - `CLEAR|FENCE01|WATCHDOG` — sent if the server fails to return HTTP 200 for 15 s while the relay is ON (or upon Wi-Fi reconnection after a drop while the relay was ON).
+- **All Commands Supported by `village_node.ino`** (`<CMD>|<node>|<seq>`, `|<node>|<seq>` optional, case-insensitive):
+  - `ALERT` or `ELEPHANT` → Red LED (`GPIO 25`) + pulsing Buzzer (`GPIO 27`) ON (`sigElephant = true`; un-mutes buzzer on OFF → ON edge)
+  - `CLEAR` → Elephant alarm OFF (`sigElephant = false`, Red LED + Buzzer OFF)
+  - `FENCE_BROKEN` → Green LED (`GPIO 26`) ON (`sigFenceBroken = true`)
+  - `FENCE_OK` → Green LED (`GPIO 26`) OFF (`sigFenceBroken = false`)
+  - `VOLTAGE_DROP` → Voltage-Drop pin (`GPIO 33`) ON (`sigVoltageDrop = true`)
+  - `VOLTAGE_OK` → Voltage-Drop pin (`GPIO 33`) OFF (`sigVoltageDrop = false`)
+  - `VOLTAGE_ZERO` → Voltage-Zero pin (`GPIO 14`) ON (`sigVoltageZero = true`)
+  - `VOLTAGE_RESTORED` → Voltage-Zero pin (`GPIO 14`) OFF (`sigVoltageZero = false`)
+  - `CLEAR_ALL` → Clears all four signals (`sigElephant`, `sigFenceBroken`, `sigVoltageDrop`, `sigVoltageZero`) immediately.
+  - **Watchdogs:** Each active signal auto-clears independently if not refreshed within `60000` ms (`AUTO_CLEAR_TIMEOUT_MS`), and all signals clear immediately if Wi-Fi disconnects.
 
 ---
 
@@ -49,13 +60,16 @@ Defined in [`fence_node/fence_node.ino`](fence_node/fence_node.ino).
 
 ### Table 2 — Village Node (Standard ESP32)
 
-Defined in [`village_node/village_node.ino`](village_node/village_node.ino) (reference sketch):
+Defined in [`village_node/village_node.ino`](village_node/village_node.ino):
 
 | Subsystem | Signal / Pin | ESP32 GPIO | Notes / `#define` |
 |---|---|---|---|
-| **Warning LED** | Anode (+ resistor) | **`GPIO 25`** | `#define ALERT_LED_PIN 25` (active-HIGH while `ALERT` active) |
-| **Active Buzzer** | `+` | **`GPIO 27`** | `#define ALERT_BUZZER_PIN 27` (300 ms ON / 300 ms OFF non-blocking) |
-| **Mute Button** | Switch to `GND` | **`GPIO 32`** | `#define MUTE_BTN_PIN 32` (`INPUT_PULLUP`; silences buzzer, keeps LED ON until `CLEAR`) |
+| **Red LED (Elephant Alert)** | Anode (+ resistor) | **`GPIO 25`** | `#define RED_LED_PIN 25` (active-HIGH while `sigElephant` is true) |
+| **Green LED (Fence Broken)** | Anode (+ resistor) | **`GPIO 26`** | `#define GREEN_LED_PIN 26` (active-HIGH while `sigFenceBroken` is true) |
+| **Active Buzzer** | `+` | **`GPIO 27`** | `#define BUZZER_PIN 27` (`BUZZER_PULSE_MS = 300` ms toggle while `sigElephant && !buzzerMuted`) |
+| **Mute Button** | Switch to `GND` | **`GPIO 32`** | `#define MUTE_BTN_PIN 32` (`INPUT_PULLUP`, `BTN_DEBOUNCE_MS = 50` ms; silences buzzer, keeps Red LED ON until `CLEAR` / next `ALERT`) |
+| **Voltage Drop Indicator** | Signal / LED | **`GPIO 33`** | `#define VOLTAGE_DROP_PIN 33` (active-HIGH while `sigVoltageDrop` is true) |
+| **Voltage Zero Indicator** | Signal / LED | **`GPIO 14`** | `#define VOLTAGE_ZERO_PIN 14` (active-HIGH while `sigVoltageZero` is true) |
 
 ### Table 3 — Reserved / Do-Not-Use Pins on ESP32-S3 N16R8
 
@@ -89,7 +103,7 @@ If you add extra peripherals to the ESP32-S3-CAM carrier board, **never** wire o
   - **Board:** `ESP32 Dev Module`
   - **Upload Speed / Flash:** Default settings (`115200` baud Serial Monitor)
 
-### 3. Configure Credentials for `fence_node`
+### 3. Configure Credentials (`passwords.h`)
 ```bash
 cp firmware/fence_node/passwords.h.example firmware/fence_node/passwords.h
 ```
@@ -101,6 +115,7 @@ Edit `firmware/fence_node/passwords.h` with your 2.4 GHz Wi-Fi SSID, password, l
 #define VILLAGE_IP    "255.255.255.255"
 #define VILLAGE_PORT  4210
 ```
+`village_node.ino` also includes `"passwords.h"` (for `WIFI_Name` and `WIFI_PASSWORD`), so create `firmware/village_node/passwords.h` (for example by copying `firmware/fence_node/passwords.h`) before compiling `village_node.ino`.
 
 ---
 
@@ -135,5 +150,5 @@ Flash and verify each standalone test at **`115200` baud** in order before deplo
 3. **Final Integration Deployment**
    - Start `python run_server.py` on the laptop.
    - Flash [`firmware/fence_node/fence_node.ino`](fence_node/fence_node.ino) to the Fence ESP32-S3-CAM.
-   - Flash [`firmware/village_node/village_node.ino`](village_node/village_node.ino) (or your teammate's Wi-Fi receiver firmware) to the Village ESP32.
-   - Confirm `[READY] Always-on streaming started.` on the Fence Node, live frames appearing on the laptop dashboard, and `[READY] Listening on UDP port 4210 for Fence Wi-Fi alerts...` on the Village Node.
+   - Flash [`firmware/village_node/village_node.ino`](village_node/village_node.ino) to the Village ESP32.
+   - Confirm `[READY] Always-on streaming started.` on the Fence Node, live frames appearing on the laptop dashboard, and `Listening on UDP 4210` on the Village Node.
