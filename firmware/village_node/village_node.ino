@@ -1,18 +1,5 @@
-// ESP32 RECEIVER (Village side) - Wi-Fi UDP receiver, protocol-compatible with
-// fence_node.ino / village_node.ino:  "<CMD>|<node>|<seq>"  (node/seq optional)
-//
-//   ALERT (or ELEPHANT) -> RED LED + BUZZER (pulsing)     variable: sigElephant
-//   CLEAR               -> elephant alarm OFF (red + buzzer)
-//   FENCE_BROKEN        -> GREEN LED ON                   variable: sigFenceBroken
-//   FENCE_OK            -> green LED OFF
-//   VOLTAGE_DROP        -> voltage-drop output ON         variable: sigVoltageDrop
-//   VOLTAGE_OK          -> voltage-drop output OFF
-//   VOLTAGE_ZERO        -> voltage-zero output ON         variable: sigVoltageZero
-//   VOLTAGE_RESTORED    -> voltage-zero output OFF
-//   CLEAR_ALL           -> everything OFF
-//
-// Every active signal auto-clears if no heartbeat/refresh within AUTO_CLEAR_TIMEOUT_MS.
-// Mute button (GPIO 32 to GND) silences the buzzer only.
+// ESP32-C6 RECEIVER (Village side) - Wi-Fi UDP receiver
+// Protocol: "<CMD>|<node>|<seq>"
 
 #include <WiFi.h>
 #include <WiFiUdp.h>
@@ -22,13 +9,13 @@ const char* WIFI_SSID = WIFI_Name;
 const char* WIFI_PASS = WIFI_PASSWORD;
 const uint16_t UDP_PORT = 4210;
 
-// ---------- OUTPUT PINS (same as village_node.ino for red/buzzer/mute) ----------
-#define RED_LED_PIN       25
-#define BUZZER_PIN        27
-#define MUTE_BTN_PIN      32   // INPUT_PULLUP, switch to GND
-#define GREEN_LED_PIN     26
-#define VOLTAGE_DROP_PIN  33
-#define VOLTAGE_ZERO_PIN  14
+// ---------- ESP32-C6 SAFE OUTPUT & INPUT PINS ----------
+#define RED_LED_PIN       2    // Red LED (Elephant Alert)
+#define BUZZER_PIN        3    // Buzzer
+#define GREEN_LED_PIN     4    // Green LED (Fence Broken)
+#define VOLTAGE_DROP_PIN  5    // Voltage Drop Indicator
+#define VOLTAGE_ZERO_PIN  6    // Voltage Zero Indicator
+#define MUTE_BTN_PIN      7    // Mute Button (INPUT_PULLUP, switch to GND)
 
 const unsigned long BUZZER_PULSE_MS       = 300;
 const unsigned long AUTO_CLEAR_TIMEOUT_MS = 60000;
@@ -86,7 +73,12 @@ void applyOutputs(bool forceLog = false) {
 }
 
 void setElephant(bool on) {
-  if (on && !sigElephant) { buzzerMuted = false; lastBuzzerToggleMs = millis(); buzzerPinOn = true; digitalWrite(BUZZER_PIN, HIGH); }
+  if (on && !sigElephant) { 
+    buzzerMuted = false; 
+    lastBuzzerToggleMs = millis(); 
+    buzzerPinOn = true; 
+    digitalWrite(BUZZER_PIN, HIGH); 
+  }
   sigElephant = on;
   if (on) rxElephant = millis();
   applyOutputs(true);
@@ -153,10 +145,11 @@ void setup() {
   pinMode(VOLTAGE_DROP_PIN, OUTPUT);
   pinMode(VOLTAGE_ZERO_PIN, OUTPUT);
   pinMode(MUTE_BTN_PIN, INPUT_PULLUP);
+  
   applyOutputs();
   connectWiFi();
   udp.begin(UDP_PORT);
-  Serial.printf("Listening on UDP %u\n", UDP_PORT);
+  Serial.printf("ESP32-C6 Listening on UDP %u\n", UDP_PORT);
   printLedStatus();
 }
 
