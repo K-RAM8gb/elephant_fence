@@ -1,24 +1,24 @@
 /*
- * Hardware Test 03: Village Node Outputs & Mute Button (Standard ESP32)
+ * Hardware Test 03: Village Node Outputs & Mute Button (ESP32-C6 Version)
  *
  * Verifies every LED, active buzzer pulse, and debounced mute button in
- * isolation (no Wi-Fi required) using the exact village_node.ino pinout.
+ * isolation (no Wi-Fi required) using safe ESP32-C6 GPIO pins.
  *
- * Pinout:
- *   RED_LED_PIN      GPIO 25  (Elephant alert LED, active-HIGH)
- *   GREEN_LED_PIN    GPIO 26  (Fence broken LED, active-HIGH)
- *   BUZZER_PIN       GPIO 27  (Active buzzer, 300 ms pulse during elephant test)
- *   MUTE_BTN_PIN     GPIO 32  (INPUT_PULLUP, switch to GND; silences buzzer)
- *   VOLTAGE_DROP_PIN GPIO 33  (Voltage drop indicator, active-HIGH)
- *   VOLTAGE_ZERO_PIN GPIO 14  (Voltage zero indicator, active-HIGH)
+ * ESP32-C6 Pinout:
+ *   RED_LED_PIN      GPIO 2  (Elephant alert LED, active-HIGH)
+ *   GREEN_LED_PIN    GPIO 3  (Fence broken LED, active-HIGH)
+ *   BUZZER_PIN       GPIO 4  (Active buzzer, 300 ms pulse during elephant test)
+ *   MUTE_BTN_PIN     GPIO 5  (INPUT_PULLUP, switch to GND; silences buzzer)
+ *   VOLTAGE_DROP_PIN GPIO 6  (Voltage drop indicator, active-HIGH)
+ *   VOLTAGE_ZERO_PIN GPIO 7  (Voltage zero indicator, active-HIGH)
  */
 
-#define RED_LED_PIN       25
-#define GREEN_LED_PIN     26
-#define BUZZER_PIN        27
-#define MUTE_BTN_PIN      32   // INPUT_PULLUP, switch to GND
-#define VOLTAGE_DROP_PIN  33
-#define VOLTAGE_ZERO_PIN  14
+#define RED_LED_PIN       2
+#define GREEN_LED_PIN     3
+#define BUZZER_PIN        4
+#define MUTE_BTN_PIN      5   // INPUT_PULLUP, switch to GND
+#define VOLTAGE_DROP_PIN  6
+#define VOLTAGE_ZERO_PIN  7
 
 const unsigned long STEP_DURATION_MS = 3000;
 const unsigned long BUZZER_PULSE_MS  = 300;
@@ -34,12 +34,12 @@ struct TestStep {
 };
 
 const TestStep TEST_STEPS[] = {
-  {"1/6 ELEPHANT ALERT (Red LED + Pulsing Buzzer - press Mute GPIO 32 to silence)", true,  true,  false, false, false},
-  {"2/6 FENCE BROKEN (Green LED)",                                                 false, false, true,  false, false},
-  {"3/6 VOLTAGE DROP (V_DROP pin)",                                                false, false, false, true,  false},
-  {"4/6 VOLTAGE ZERO (V_ZERO pin)",                                                false, false, false, false, true },
-  {"5/6 ALL SIGNALS ON (All LEDs + Pulsing Buzzer)",                               true,  true,  true,  true,  true },
-  {"6/6 CLEAR ALL (All outputs OFF)",                                              false, false, false, false, false},
+  {"1/6 ELEPHANT ALERT (Red LED + Pulsing Buzzer - press Mute GPIO 5 to silence)", true,  true,  false, false, false},
+  {"2/6 FENCE BROKEN (Green LED)",                                                false, false, true,  false, false},
+  {"3/6 VOLTAGE DROP (V_DROP pin)",                                               false, false, false, true,  false},
+  {"4/6 VOLTAGE ZERO (V_ZERO pin)",                                               false, false, false, false, true },
+  {"5/6 ALL SIGNALS ON (All LEDs + Pulsing Buzzer)",                              true,  true,  true,  true,  true },
+  {"6/6 CLEAR ALL (All outputs OFF)",                                             false, false, false, false, false},
 };
 const size_t NUM_STEPS = sizeof(TEST_STEPS) / sizeof(TEST_STEPS[0]);
 
@@ -74,7 +74,7 @@ void applyStep(size_t idx, unsigned long now) {
   }
 
   Serial.printf("\n[STEP] %s\n", s.label);
-  Serial.printf("[PINS] RED(25)=%s | GREEN(26)=%s | BUZZER(27)=%s | V_DROP(33)=%s | V_ZERO(14)=%s\n",
+  Serial.printf("[PINS] RED(2)=%s | GREEN(3)=%s | BUZZER(4)=%s | V_DROP(6)=%s | V_ZERO(7)=%s\n",
                 s.red   ? "HIGH" : "LOW",
                 s.green ? "HIGH" : "LOW",
                 s.buzzer ? "PULSE" : "LOW",
@@ -95,12 +95,12 @@ void pollMuteButton(unsigned long now) {
         buzzerMuted = true;
         buzzerPinOn = false;
         digitalWrite(BUZZER_PIN, LOW);
-        Serial.println("[MUTE] Button pressed (GPIO 32 = LOW) -> Buzzer silenced");
+        Serial.println("[MUTE] Button pressed (GPIO 5 = LOW) -> Buzzer silenced");
       } else {
-        Serial.println("[BTN] Mute button pressed (GPIO 32 = LOW)");
+        Serial.println("[BTN] Mute button pressed (GPIO 5 = LOW)");
       }
     } else {
-      Serial.println("[BTN] Mute button released (GPIO 32 = HIGH)");
+      Serial.println("[BTN] Mute button released (GPIO 5 = HIGH)");
     }
   }
 }
@@ -129,9 +129,9 @@ void setup() {
   digitalWrite(VOLTAGE_ZERO_PIN, LOW);
 
   Serial.begin(115200);
-  delay(500);
-  Serial.println("\n=== [TEST 03] Village ESP32 Outputs & Mute Button ===");
-  Serial.println("Cycling outputs every 3s. Ground GPIO 32 anytime to test Mute button.");
+  delay(1000); // ESP32-C6 USB CDC Serial நிலைபெற 1 வினாடி அவகாசம்
+  Serial.println("\n=== [TEST 03] Village ESP32-C6 Outputs & Mute Button ===");
+  Serial.println("Cycling outputs every 3s. Ground GPIO 5 anytime to test Mute button.");
 
   unsigned long now = millis();
   stepStartedMs = now;
